@@ -62,6 +62,10 @@ tasks.shadowJar {
     archiveBaseName.set("ninja-client")
     archiveVersion.set("")
     archiveClassifier.set("all")
+    manifest.attributes(
+        "Implementation-Title" to project.name,
+        "Implementation-Version" to project.version.toString(),
+    )
     mergeServiceFiles()
 
     // Bundle game assets and data from repo root so the fat JAR works standalone.
@@ -81,10 +85,14 @@ tasks.build {
 // Copy the fat JAR to the repo root so the launcher always picks up the latest local build.
 // Running ':client:shadowJar' or ':client:build' automatically refreshes the launcher JAR.
 // doNotTrackState: repo root may contain OneDrive-locked files that break MD5 state tracking.
-tasks.register<Copy>("copyJarToRoot") {
+tasks.register("copyJarToRoot") {
     doNotTrackState("repo root may have OneDrive-locked files that break incremental MD5 hashing")
-    from(tasks.shadowJar)
-    into(repoRoot)
+    val archive = tasks.shadowJar.flatMap { it.archiveFile }
+    inputs.file(archive)
+    outputs.file(repoRoot.resolve("ninja-client-all.jar"))
+    doLast {
+        archive.get().asFile.copyTo(repoRoot.resolve("ninja-client-all.jar"), overwrite = true)
+    }
     dependsOn(tasks.shadowJar)
     mustRunAfter(tasks.named("compileTestJava"))
 }

@@ -42,6 +42,10 @@ tasks.shadowJar {
     archiveBaseName.set("ninja-server")
     archiveVersion.set("")
     archiveClassifier.set("all")
+    manifest.attributes(
+        "Implementation-Title" to project.name,
+        "Implementation-Version" to project.version.toString(),
+    )
     mergeServiceFiles()
 }
 

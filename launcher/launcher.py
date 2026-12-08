@@ -17,6 +17,7 @@ Stdlib only: tkinter for UI, urllib.request for HTTP, hashlib for SHA256.
 
 import hashlib
 import json
+import logging
 import os
 import platform
 import re
@@ -30,6 +31,7 @@ import urllib.error
 import urllib.request
 import webbrowser
 import uuid
+import zipfile
 from pathlib import Path
 from tkinter import messagebox
 import tkinter as tk
@@ -154,10 +156,6 @@ def _get_base_dir() -> Path:
 
 def _get_version_path() -> Path:
     return _get_base_dir() / VERSION_FILE
-
-
-def _get_game_exe() -> Path:
-    return _get_base_dir() / GAME_EXE_NAME
 
 
 def _get_splash_path() -> Path | None:
@@ -326,12 +324,50 @@ def _read_tail(path: Path, n: int = _LOG_TAIL_LINES) -> str:
         return "(could not read log file)"
 
 
+def _get_java_jar(module: str, name: str) -> Path:
+    root_jar = _get_base_dir() / name
+    local_app_data = os.environ.get("LOCALAPPDATA")
+    if not getattr(sys, "frozen", False) and local_app_data:
+        build_jar = Path(local_app_data) / "indie-ninja-builds" / module / "libs" / name
+        if build_jar.is_file() and (
+            not root_jar.is_file() or build_jar.stat().st_mtime_ns > root_jar.stat().st_mtime_ns
+        ):
+            logging.getLogger(__name__).info("Using %s build JAR: %s", module, build_jar)
+            return build_jar
+    return root_jar
+
+
 def _get_server_jar() -> Path:
-    return _get_base_dir() / SERVER_JAR_NAME
+    return _get_java_jar("server", SERVER_JAR_NAME)
 
 
 def _get_client_jar() -> Path:
-    return _get_base_dir() / CLIENT_JAR_NAME
+    return _get_java_jar("client", CLIENT_JAR_NAME)
+
+
+def _read_jar_version(path: Path) -> str | None:
+    try:
+        with zipfile.ZipFile(path) as jar:
+            manifest = jar.read("META-INF/MANIFEST.MF").decode("utf-8")
+    except (OSError, KeyError, UnicodeError, zipfile.BadZipFile):
+        return None
+    # Unfold continuation lines and read only the manifest's main section.
+    lines = manifest.splitlines()
+    main_section = "\n".join(lines).split("\n\n", 1)[0].replace("\n ", "")
+    for line in main_section.splitlines():
+        key, sep, value = line.partition(":")
+        if sep and key.lower() == "implementation-version":
+            return value.strip() or None
+    return None
+
+
+def _compute_save_checksum(content: bytes) -> str:
+    return hashlib.sha256(content).hexdigest()
+
+
+def _write_save_checksum(slot_dir: Path) -> None:
+    checksum = _compute_save_checksum((slot_dir / "savegame.json").read_bytes())
+    (slot_dir / "savegame.sha256").write_text(checksum, encoding="utf-8")
 
 
 def _find_java_exe() -> str | None:
@@ -900,6 +936,16 @@ class LauncherApp:
             bg=BG_DARK,
         )
         self._java_jar_label.pack(side="left")
+        self._java_warning_var = tk.StringVar()
+        tk.Label(
+            ctrl,
+            textvariable=self._java_warning_var,
+            font=("Consolas", 8),
+            fg="#ffd700",
+            bg=BG_DARK,
+            wraplength=620,
+            justify="left",
+        ).pack(anchor="w")
 
         # ── Multiplayer section ───────────────────────────────────────────────
         tk.Frame(ctrl, height=1, bg=ACCENT).pack(fill="x", pady=(10, 0))
@@ -2243,7 +2289,12 @@ class LauncherApp:
         backups_dir.mkdir(parents=True, exist_ok=True)
         ts = time.strftime("%Y%m%d_%H%M%S")
         dest = backups_dir / f"savegame_{ts}.json"
+        if dest.exists():
+            dest = backups_dir / f"savegame_{ts}_{uuid.uuid4().hex}.json"
         dest.write_bytes(save_path.read_bytes())
+        checksum = save_path.with_suffix(".sha256")
+        if checksum.exists():
+            shutil.copyfile(checksum, dest.with_suffix(".sha256"))
         if not silent:
             self._refresh_backups_list()
             messagebox.showinfo("Backup Created", f"Saved as:\n{dest.name}", parent=self.root)
@@ -2263,9 +2314,11 @@ class LauncherApp:
             parent=self.root,
         ):
             return
+        slot_dir = self._active_slot_dir()
+        content = path.read_bytes()
         self._backup_save_now(silent=True)
-        dest = self._active_slot_dir() / "savegame.json"
-        dest.write_bytes(path.read_bytes())
+        (slot_dir / "savegame.json").write_bytes(content)
+        _write_save_checksum(slot_dir)
         self._refresh_saves_display()
         messagebox.showinfo("Restored", f"Restore complete: {path.name}", parent=self.root)
 
@@ -2285,6 +2338,7 @@ class LauncherApp:
             return
         bak = self._backup_save_now(silent=True)
         save_path.unlink()
+        save_path.with_suffix(".sha256").unlink(missing_ok=True)
         self._refresh_saves_display()
         self._refresh_slot_badges()
         note = f"\nBackup saved as: {bak.name}" if bak else ""
@@ -3225,73 +3279,124 @@ class LauncherApp:
         server_jar_asset: dict | None,
         client_jar_asset: dict | None,
     ) -> None:
-        """Download ninja-server-all.jar and ninja-client-all.jar with no exe involved."""
+        """Stage and validate the release before replacing either installed JAR."""
         tag = release.get("tag_name", "")
+        jars = {
+            SERVER_JAR_NAME: server_jar_asset,
+            CLIENT_JAR_NAME: client_jar_asset,
+        }
+        base_dir = _get_base_dir()
+        staged = {base_dir / name: base_dir / f"{name}.new" for name in jars}
+        version_path = base_dir / VERSION_FILE
+        version_stage = version_path.with_suffix(".json.new")
+        backups = {}
+        replaced = []
+        error = None
         try:
-            for jar_asset, jar_dest_name, label in [
-                (server_jar_asset, SERVER_JAR_NAME, "server JAR"),
-                (client_jar_asset, CLIENT_JAR_NAME, "client JAR"),
-            ]:
-                if not jar_asset or self._download_cancel.is_set():
-                    continue
-                jar_url = jar_asset["browser_download_url"]
-                jar_size = jar_asset.get("size", 0)
-                jar_dest = _get_base_dir() / f"{jar_dest_name}.new"
-                self.root.after(0, self._status_var.set, f"Downloading {label}…")
-                self.root.after(0, self._progress_var.set, 0.0)
-                try:
-                    req = urllib.request.Request(
-                        jar_url,
-                        headers={"User-Agent": f"indie-ninja-launcher/{LAUNCHER_VERSION}"},
-                    )
-                    with urllib.request.urlopen(req, timeout=60) as resp:
-                        if jar_size <= 0:
-                            jar_size = int(resp.headers.get("Content-Length", 0))
-                        downloaded = 0
-                        with open(jar_dest, "wb") as f:
-                            while True:
-                                if self._download_cancel.is_set():
-                                    raise OSError("Download cancelled.")
-                                chunk = resp.read(65536)
-                                if not chunk:
-                                    break
-                                f.write(chunk)
-                                downloaded += len(chunk)
-                                if jar_size > 0:
-                                    pct = min(100.0, downloaded / jar_size * 100)
-                                    self.root.after(0, self._progress_var.set, pct)
-                    final_jar = _get_base_dir() / jar_dest_name
-                    final_jar.unlink(missing_ok=True)
-                    jar_dest.rename(final_jar)
-                except Exception as exc:
-                    jar_dest.unlink(missing_ok=True)
-                    self.root.after(0, self._on_download_error, f"{label} failed: {exc}")
-                    return
+            if not all(jars.values()) or not tag.lstrip("v"):
+                raise ValueError("A release tag and both JAR assets are required.")
+            for installed, temporary in staged.items():
+                self._stage_release_jar(jars[installed.name], release.get("assets", []), temporary)
 
-            # Update local version from release tag
-            ver = tag.lstrip("v")
-            if ver:
-                vpath = _get_version_path()
-                try:
-                    try:
-                        data = json.loads(vpath.read_text(encoding="utf-8"))
-                    except Exception:
-                        data = {}
-                    data["version"] = ver
-                    vpath.write_text(json.dumps(data, indent=2), encoding="utf-8")
-                except Exception:
-                    pass
+            try:
+                version_data = json.loads(version_path.read_text(encoding="utf-8"))
+            except FileNotFoundError:
+                version_data = {}
+            version_data["version"] = tag.lstrip("v")
 
-            docs_ok, docs_reason = self._sync_player_expectations(tag)
-            docs_note = (
-                "PLAYER_EXPECTATIONS synced"
-                if docs_ok
-                else f"PLAYER_EXPECTATIONS sync failed ({docs_reason})"
-            )
-            self.root.after(0, self._on_download_done, tag, docs_note)
+            for installed in staged:
+                if installed.exists():
+                    backup = installed.with_suffix(f".jar.{uuid.uuid4().hex}.rollback")
+                    backups[installed] = backup
+                    shutil.copy2(installed, backup)
 
+            if self._download_cancel.is_set():
+                raise OSError("Download cancelled.")
+            for installed, temporary in staged.items():
+                temporary.replace(installed)
+                replaced.append(installed)
+            version_stage.write_text(json.dumps(version_data, indent=2), encoding="utf-8")
+            version_stage.replace(version_path)
         except Exception as exc:
-            self.root.after(0, self._on_download_error, str(exc))
+            rollback_errors = []
+            for installed in reversed(replaced):
+                try:
+                    if installed in backups:
+                        backups[installed].replace(installed)
+                    else:
+                        installed.unlink()
+                except OSError as rollback_error:
+                    backup = backups.pop(installed, None)
+                    recovery = f" (original saved at {backup})" if backup else ""
+                    rollback_errors.append(f"{rollback_error}{recovery}")
+            error = str(exc)
+            if rollback_errors:
+                error += "; rollback failed: " + "; ".join(rollback_errors)
+        finally:
+            for temporary in (*staged.values(), version_stage, *backups.values()):
+                try:
+                    temporary.unlink(missing_ok=True)
+                except OSError:
+                    logging.getLogger(__name__).warning("Could not remove %s", temporary)
+
+        if error is not None:
+            self.root.after(0, self._on_download_error, error)
+            return
+
+        docs_ok, docs_reason = self._sync_player_expectations(tag)
+        docs_note = (
+            "PLAYER_EXPECTATIONS synced"
+            if docs_ok
+            else f"PLAYER_EXPECTATIONS sync failed ({docs_reason})"
+        )
+        self.root.after(0, self._on_download_done, tag, docs_note)
+
+    def _stage_release_jar(self, asset: dict, assets: list[dict], destination: Path) -> None:
+        name = asset.get("name", destination.stem)
+        self.root.after(0, self._status_var.set, f"Downloading {name}...")
+        self.root.after(0, self._progress_var.set, 0.0)
+        headers = {"User-Agent": f"indie-ninja-launcher/{LAUNCHER_VERSION}"}
+        digest = asset.get("digest")
+        if digest:
+            algorithm, _, expected_sha = digest.partition(":")
+            if algorithm.lower() != "sha256":
+                raise ValueError(f"Unsupported digest for {name}: {algorithm}")
+        else:
+            checksum_asset = next((a for a in assets if a.get("name") == f"{name}.sha256"), None)
+            expected_sha = None
+            if checksum_asset:
+                request = urllib.request.Request(checksum_asset["browser_download_url"], headers=headers)
+                with urllib.request.urlopen(request, timeout=10) as response:
+                    expected_sha = response.read(4096).decode("ascii").split()[0]
+        if expected_sha is not None and not re.fullmatch(r"[0-9a-fA-F]{64}", expected_sha):
+            raise ValueError(f"Invalid SHA-256 digest for {name}.")
+
+        if self._download_cancel.is_set():
+            raise OSError("Download cancelled.")
+        request = urllib.request.Request(asset["browser_download_url"], headers=headers)
+        sha256 = hashlib.sha256()
+        downloaded = 0
+        with urllib.request.urlopen(request, timeout=60) as response, destination.open("wb") as output:
+            jar_size = asset.get("size") or int(response.headers.get("Content-Length", 0))
+            while True:
+                if self._download_cancel.is_set():
+                    raise OSError("Download cancelled.")
+                chunk = response.read(65536)
+                if not chunk:
+                    break
+                output.write(chunk)
+                sha256.update(chunk)
+                downloaded += len(chunk)
+                if jar_size:
+                    self.root.after(0, self._progress_var.set, min(100.0, downloaded / jar_size * 100))
+
+        if jar_size and downloaded != jar_size:
+            raise ValueError(f"Incomplete download for {name}: {downloaded} of {jar_size} bytes.")
+        if expected_sha and sha256.hexdigest() != expected_sha.lower():
+            raise ValueError(f"SHA-256 verification failed for {name}.")
+        with zipfile.ZipFile(destination) as jar:
+            if not jar.infolist() or jar.testzip() is not None:
+                raise ValueError(f"Invalid JAR download: {name}.")
 
     def _on_download_done(self, tag: str, docs_note: str = "") -> None:
         self._downloading = False
@@ -3321,36 +3426,6 @@ class LauncherApp:
         self._refresh_download_btn()
 
     # ── Launch helpers ────────────────────────────────────────────────────────
-
-    def _launch_with_args(self, *extra_args: str) -> None:
-        """Build command for the game exe + extra_args, Popen it, then minimise launcher."""
-        game_path = _get_game_exe()
-        if not game_path.exists():
-            messagebox.showerror(
-                "Game Not Found",
-                f"Could not find the game at:\n{game_path}\n\nPlease download a version first.",
-                parent=self.root,
-            )
-            return
-        cmd = [str(game_path)]
-        # Inject --record if the Replays tab checkbox is set (skip for replay playback)
-        if self._record_var.get() and "--replay" not in extra_args:
-            rec_name = self._record_name_var.get().strip()
-            if not rec_name:
-                rec_name = f"session_{int(time.time())}"
-            if not rec_name.endswith(".json"):
-                rec_name += ".json"
-            cmd += ["--record", rec_name]
-            self._record_var.set(0)
-
-        cmd.extend(extra_args)
-        try:
-            proc = subprocess.Popen(cmd)
-            self._status_var.set("Game Running…  (launcher minimised)")
-            self.root.iconify()
-            threading.Thread(target=self._watch_game_process, args=(proc,), daemon=True).start()
-        except Exception as exc:
-            messagebox.showerror("Launch Error", str(exc), parent=self.root)
 
     # ── JAR info helpers ─────────────────────────────────────────────────────
 
@@ -3458,15 +3533,35 @@ class LauncherApp:
 
     def _refresh_java_section(self) -> None:
         """Update JAR status label and button states based on current disk state."""
-        client_ok = _get_client_jar().exists()
-        server_ok = _get_server_jar().exists()
+        client_jar, server_jar = _get_client_jar(), _get_server_jar()
+        client_ok, server_ok = client_jar.is_file(), server_jar.is_file()
+        client_version = _read_jar_version(client_jar) if client_ok else None
+        server_version = _read_jar_version(server_jar) if server_ok else None
+        expected_version = _read_local_version()
+        stale = []
+        for name, exists, version in (
+            ("client", client_ok, client_version),
+            ("server", server_ok, server_version),
+        ):
+            if exists and not version:
+                stale.append(f"{name} JAR has no build version")
+            elif exists and version != expected_version:
+                stale.append(f"{name} JAR is {version}, expected {expected_version}")
+        warning = ""
+        if stale:
+            warning = f"Stale build ({', '.join(stale)})"
+            if not getattr(sys, "frozen", False):
+                warning += " — run tools/build-game.ps1"
+        self._java_warning_var.set(warning)
 
         if client_ok and server_ok:
-            self._java_jar_var.set("JARs installed")
+            self._java_jar_var.set(f"Game build: {client_version or 'unknown'}")
             self._java_jar_label.configure(fg="#4caf50")
         elif client_ok or server_ok:
             missing = "server" if not server_ok else "client"
-            self._java_jar_var.set(f"{missing} JAR missing — reinstall")
+            self._java_jar_var.set(
+                f"Game build: {client_version or 'unknown'} ({missing} JAR missing)"
+            )
             self._java_jar_label.configure(fg="#ffd700")
         else:
             self._java_jar_var.set("JARs not installed — click Install")
@@ -3918,6 +4013,8 @@ class LauncherApp:
 
 
 def main() -> None:
+    if not getattr(sys, "frozen", False):
+        logging.basicConfig(level=logging.INFO)
     app = LauncherApp()
     app.run()
 
