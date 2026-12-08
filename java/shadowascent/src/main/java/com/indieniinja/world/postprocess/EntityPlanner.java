@@ -293,10 +293,15 @@ public final class EntityPlanner {
             byte[][] grid,
             WorldGraph.RoomNode room,
             long roomSeed) {
+        return placeBoss(grid, room, roomSeed, LevelLayout.BossSelection.LEGACY);
+    }
 
+    public static LevelLayout.BossSpawn placeBoss(
+            byte[][] grid,
+            WorldGraph.RoomNode room,
+            long roomSeed,
+            LevelLayout.BossSelection bossSelection) {
         if (room.type != WorldGraph.RoomType.BOSS) return null;
-
-        long seed = SeedHierarchy.deriveFeature(roomSeed, "boss");
 
         float centreX = COLS * TILE * 0.5f;
         float arenaY  = ROWS * TILE * 0.70f;   // bottom-third of room
@@ -306,8 +311,13 @@ public final class EntityPlanner {
         // Guarantee flat floor directly under boss
         ensureFloor(grid, centreX, arenaY, 4);
 
-        BossType bossType = BossType.fromSeed(seed);
+        BossType bossType = selectBoss(roomSeed, bossSelection);
         return new LevelLayout.BossSpawn(bossType.wire, centreX, arenaY);
+    }
+
+    /** Select the boss identity for a post-processed room using its boss feature seed. */
+    public static BossType selectBoss(long roomSeed, LevelLayout.BossSelection bossSelection) {
+        return bossSelection.select(SeedHierarchy.deriveFeature(roomSeed, "boss"));
     }
 
     /** Remove non-boundary tiles within radiusTiles of (cx, cy). */

@@ -1,12 +1,12 @@
 package com.indieniinja.sim;
 
 import com.indieniinja.physics.PhysicsConstants;
-import com.indieniinja.sim.BossType;
 import com.indieniinja.physics.SpatialHash;
 import com.indieniinja.physics.TileRect;
 import com.indieniinja.world.HubRegistry;
 import com.indieniinja.world.WorldGenerator;
 import com.indieniinja.world.WorldGraph;
+import com.indieniinja.world.postprocess.EntityPlanner;
 import com.indieniinja.world.postprocess.RoomContent;
 import com.indieniinja.world.postprocess.RoomPostProcessor;
 import com.indieniinja.world.puzzle.PuzzlePlan;
@@ -123,6 +123,19 @@ public final class LevelLayout {
      * One per "boss" room, positioned at the centre-bottom of the arena.
      */
     public record BossSpawn(String bossTypeWire, float x, float y) {}
+
+    /**
+     * Boss selection for a layout. Act -1 uses legacy seed selection.
+     * A non-null mission override takes precedence over the act pool.
+     */
+    public record BossSelection(int act, BossType override) {
+        public static final BossSelection LEGACY = new BossSelection(-1, null);
+
+        public BossType select(long seed) {
+            if (override != null) return override;
+            return act == -1 ? BossType.fromSeed(seed) : BossType.selectForAct(act, seed);
+        }
+    }
 
     /**
      * Spawn descriptor for a portal.
@@ -585,6 +598,12 @@ public final class LevelLayout {
     public static LevelLayout buildProceduralLayout(
             long seed, java.util.Collection<String> neighborDirs, String roomType,
             String masterHubId) {
+        return buildProceduralLayout(seed, neighborDirs, roomType, masterHubId, BossSelection.LEGACY);
+    }
+
+    public static LevelLayout buildProceduralLayout(
+            long seed, java.util.Collection<String> neighborDirs, String roomType,
+            String masterHubId, BossSelection bossSelection) {
         final int TILE = 32;
         final int COLS = PhysicsConstants.ROOM_WIDTH_TILES;   // 128
         final int ROWS = PhysicsConstants.ROOM_HEIGHT_TILES;  // 128
@@ -674,7 +693,7 @@ public final class LevelLayout {
         // ── Boss room: one boss + 2-4 minion enemies; no regular pickups ─────
         BossSpawn bossSpawn = null;
         if (isBossRoom) {
-            BossType bt = BossType.fromSeed(seed);
+            BossType bt = bossSelection.select(seed);
             bossSpawn = new BossSpawn(bt.wire, spawnX, spawnY);
         }
 
@@ -1075,6 +1094,11 @@ public final class LevelLayout {
      * transform needed).
      */
     public static LevelLayout buildUnifiedWorldLayout(WorldGraph graph, String masterHubId) {
+        return buildUnifiedWorldLayout(graph, masterHubId, BossSelection.LEGACY);
+    }
+
+    public static LevelLayout buildUnifiedWorldLayout(
+            WorldGraph graph, String masterHubId, BossSelection bossSelection) {
         final int TILE    = 32;
         final int COLS    = PhysicsConstants.ROOM_WIDTH_TILES;   // 128
         final int ROWS    = PhysicsConstants.ROOM_HEIGHT_TILES;  // 128
@@ -1133,7 +1157,7 @@ public final class LevelLayout {
 
             // ── Build per-room layout to get entity spawns (room-local) ──────
             LevelLayout roomLayout = buildProceduralLayout(
-                room.seed, room.neighborDirs(), effectiveWire, masterHubId);
+                room.seed, room.neighborDirs(), effectiveWire, masterHubId, bossSelection);
 
             // Offset all spawns into world-space
             for (EnemySpawn e : roomLayout.enemySpawns)
@@ -1201,6 +1225,11 @@ public final class LevelLayout {
      */
     public static LevelLayout buildUnifiedWorldLayoutFromPlan(
             WorldGraph graph, PuzzlePlan plan, String masterHubId) {
+        return buildUnifiedWorldLayoutFromPlan(graph, plan, masterHubId, BossSelection.LEGACY);
+    }
+
+    public static LevelLayout buildUnifiedWorldLayoutFromPlan(
+            WorldGraph graph, PuzzlePlan plan, String masterHubId, BossSelection bossSelection) {
         final int TILE    = 32;
         final int COLS    = PhysicsConstants.ROOM_WIDTH_TILES;   // 128
         final int ROWS    = PhysicsConstants.ROOM_HEIGHT_TILES;  // 128
@@ -1317,11 +1346,15 @@ public final class LevelLayout {
                     m.id, offX + m.x, offY + m.y, m.width, m.height,
                     offX + m.leftBound, offX + m.rightBound, m.vx));
 
-            if (firstBoss == null && content.bossSpawn != null)
+            if (firstBoss == null && content.bossSpawn != null) {
+                String bossWire = BossSelection.LEGACY.equals(bossSelection)
+                    ? content.bossSpawn.bossTypeWire()
+                    : EntityPlanner.selectBoss(room.seed, bossSelection).wire;
                 firstBoss = new BossSpawn(
-                    content.bossSpawn.bossTypeWire(),
+                    bossWire,
                     offX + content.bossSpawn.x(),
                     offY + content.bossSpawn.y());
+            }
 
             // Spawn point from start room
             if (room.gridX == startRoom.gridX && room.gridY == startRoom.gridY) {

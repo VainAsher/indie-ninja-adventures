@@ -225,7 +225,8 @@ public final class SimBoss {
                 // Attack when close enough
                 if (attackCooldown <= 0) {
                     if (dist <= MELEE_RANGE)  startAttack(BossAIState.ATTACK_MELEE);
-                    else if (dist <= RANGED_RANGE) startAttack(BossAIState.ATTACK_RANGED);
+                    else if (type != BossType.SAMSON_GHOST && dist <= RANGED_RANGE)
+                        startAttack(BossAIState.ATTACK_RANGED);
                 }
 
                 // Lose aggro
