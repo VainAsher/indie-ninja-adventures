@@ -334,6 +334,11 @@ public final class CutsceneManager {
             case DIALOGUE -> {
                 String speaker = step.speaker != null ? step.speaker : "";
                 String text    = step.textKey  != null ? step.textKey  : "";
+                var authored = dialogue.resolveNodeText(step.textKey);
+                if (authored != null) {
+                    speaker = authored.speaker();
+                    text = authored.text();
+                }
                 dialogue.startInline(speaker, text);
                 waitingForDialogue = true;
                 yield false; // async — tick() handles the wait

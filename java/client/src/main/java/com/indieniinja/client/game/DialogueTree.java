@@ -106,16 +106,23 @@ public final class DialogueTree {
     public static Map<String, DialogueTree> loadAllFromYarn(FileHandle dir) {
         Map<String, DialogueTree> out = new HashMap<>();
         if (!dir.exists() || !dir.isDirectory()) return out;
-        for (FileHandle fh : dir.list(".yarn")) {
-            try {
-                String treeName = fh.nameWithoutExtension();
-                DialogueTree tree = parseYarnFile(treeName, fh.readString("UTF-8"));
-                if (tree != null) out.put(treeName, tree);
-            } catch (Exception e) {
-                com.badlogic.gdx.Gdx.app.error("DialogueTree", "Failed to load " + fh.path() + ": " + e.getMessage());
-            }
+        for (FileHandle file : dir.list(".yarn")) {
+            DialogueTree tree = loadFromYarn(file);
+            if (tree != null) out.put(tree.dialogueId, tree);
         }
         return out;
+    }
+
+    static DialogueTree loadFromYarn(FileHandle file) {
+        if (!file.exists()) return null;
+        try {
+            return parseYarnFile(file.nameWithoutExtension(), file.readString("UTF-8"));
+        } catch (Exception e) {
+            if (com.badlogic.gdx.Gdx.app != null) {
+                com.badlogic.gdx.Gdx.app.error("DialogueTree", "Failed to load " + file.path(), e);
+            }
+            return null;
+        }
     }
 
     private static DialogueTree parseYarnFile(String treeId, String content) {
@@ -127,7 +134,7 @@ public final class DialogueTree {
         String[] blocks = content.split("===");
         for (String block : blocks) {
             block = block.trim();
-            if (block.isEmpty() || block.startsWith("//")) continue;
+            if (block.isEmpty()) continue;
             int dashIdx = block.indexOf("---");
             if (dashIdx < 0) continue;
 

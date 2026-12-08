@@ -229,18 +229,6 @@
       "height": 128,
       "snap_to_reachable_ground": true,
       "max_snap_radius_tiles": 48
-    },
-    {
-      "mission_id": "sophia_q2_slander",
-      "location_id": "sophia",
-      "room_grid_x_offset": 0,
-      "room_grid_y_offset": 0,
-      "x": 2336,
-      "y": 3904,
-      "width": 96,
-      "height": 128,
-      "snap_to_reachable_ground": true,
-      "max_snap_radius_tiles": 48
     }
   ]
 }

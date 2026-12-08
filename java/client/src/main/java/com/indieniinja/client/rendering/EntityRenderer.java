@@ -662,7 +662,8 @@ public final class EntityRenderer {
                 case "dead"                                            -> "dead";
                 default                                                -> "idle";
             };
-            animKey = boss.bossType + "_" + aiKey;
+            String animationBoss = "samson_ghost".equals(boss.bossType) ? "forest_guardian" : boss.bossType;
+            animKey = animationBoss + "_" + aiKey;
         }
         float stateTime = tickStateTime(boss.bossId, animKey, dt);
         TextureRegion frame = anims.getFrame(animKey, stateTime, 8f);

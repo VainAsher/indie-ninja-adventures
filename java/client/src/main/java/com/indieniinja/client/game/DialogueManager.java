@@ -48,6 +48,10 @@ public final class DialogueManager {
             }
         }
         this.trees = DialogueTree.loadAll(Gdx.files.internal("data/dialogues.json"));
+        // Packaged assets may provide individual files without a listable directory.
+        // The sparring cutscene lines are authored only in Yarn.
+        DialogueTree sparring = DialogueTree.loadFromYarn(Gdx.files.internal("data/dialogues/samson_sparring.yarn"));
+        if (sparring != null) this.trees.put(sparring.dialogueId, sparring);
     }
 
     // ── Story context ─────────────────────────────────────────────────────────
@@ -113,6 +117,18 @@ public final class DialogueManager {
         currentNode = node;
         history.clear();
         history.add(nodeId);
+    }
+
+    public record NodeText(String speaker, String text) {}
+
+    /** Resolve the first authored line for an inline cutscene reference. */
+    public NodeText resolveNodeText(String nodeId) {
+        if (nodeId == null || nodeId.isBlank()) return null;
+        for (DialogueTree tree : trees.values()) {
+            DialogueNode node = tree.node(nodeId);
+            if (node != null && !node.text.isBlank()) return new NodeText(node.speaker, node.text);
+        }
+        return null;
     }
 
     public boolean isActive()                { return currentNode != null; }

@@ -425,6 +425,9 @@ public final class SaveManager {
         if (d.missionBestTimes  == null) d.missionBestTimes  = new java.util.HashMap<>();
         if (d.missionAttempts   == null) d.missionAttempts   = new java.util.HashMap<>();
         if (d.playerInventory   == null) d.playerInventory   = new java.util.HashMap<>();
+        d.pendingMissionRewards = mutableMap(d.pendingMissionRewards);
+        d.pendingMissionRewards.entrySet().removeIf(reward -> reward.getKey() == null
+            || reward.getKey().isBlank() || reward.getValue() == null || reward.getValue() <= 0);
         if (d.missionStates     == null) d.missionStates     = new java.util.HashMap<>();
         if (d.activeMissionObjectiveProgress == null) d.activeMissionObjectiveProgress = new java.util.HashMap<>();
         if (d.storyFlags        == null) d.storyFlags        = new java.util.HashMap<>();
@@ -524,6 +527,7 @@ public final class SaveManager {
         d.missionAttempts = mutableMap(d.missionAttempts);
         d.missionBestTimes = mutableMap(d.missionBestTimes);
         d.playerInventory = mutableMap(d.playerInventory);
+        d.pendingMissionRewards = mutableMap(d.pendingMissionRewards);
         d.defeatedBosses = mutableList(d.defeatedBosses);
         d.visitedRoomKeys = mutableList(d.visitedRoomKeys);
         d.achievements = mutableList(d.achievements);

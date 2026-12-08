@@ -24,8 +24,11 @@ import com.indieniinja.client.game.StoryManager;
 import com.indieniinja.client.game.cutscene.CutsceneLoader;
 import com.indieniinja.client.game.cutscene.CutsceneMarkerRegistry;
 import com.indieniinja.client.network.NetworkClientThread;
+import com.indieniinja.sim.BossType;
 import com.indieniinja.sim.GameSimulator;
+import com.indieniinja.sim.ItemDatabase;
 import com.indieniinja.sim.LevelLayout;
+import com.indieniinja.sim.SimInventory;
 import com.indieniinja.sim.SimPlayer;
 import com.indieniinja.client.rendering.AnimationRegistry;
 import com.indieniinja.client.rendering.BlobTileSet;
@@ -55,7 +58,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 /**
- * In-game screen — contains the full render + simulation loop.
+ * In-game screen â€” contains the full render + simulation loop.
  *
  * Extracted from NinjaGameClient (which now extends Game and manages screens).
  * ESC toggles a PauseScreen overlay; the network thread keeps running while
@@ -81,10 +84,10 @@ public final class GameScreen implements Screen {
     private final String          host;
     private final int             port;
     private final String          gameMode;
-    /** True when running offline — no NetworkClientThread, local GameSimulator only. */
+    /** True when running offline â€” no NetworkClientThread, local GameSimulator only. */
     private final boolean         soloMode;
 
-    // ── Core subsystems ───────────────────────────────────────────────────────
+    // â”€â”€ Core subsystems â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
     private SpriteBatch         batch;
     /** Reusable matrix for translating entity draws by the current room world-space offset. */
     private final com.badlogic.gdx.math.Matrix4 entityTransform = new com.badlogic.gdx.math.Matrix4();
@@ -94,12 +97,12 @@ public final class GameScreen implements Screen {
     private InputPoller         inputPoller;
     private NetworkClientThread networkClient;
 
-    // ── Solo mode (offline) ───────────────────────────────────────────────────
-    /** Local authoritative simulator — non-null only in solo mode. */
+    // â”€â”€ Solo mode (offline) â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+    /** Local authoritative simulator â€” non-null only in solo mode. */
     private GameSimulator       localSim;
     /** Monotonically increasing frame counter for the local sim. */
     private long                localFrame = 0;
-    /** WorldGraph for the solo session — drives the multi-room megamap. */
+    /** WorldGraph for the solo session â€” drives the multi-room megamap. */
     private WorldGraph          soloWorldGraph;
     /** Current room grid coords in solo mode (derived from player position). */
     private int                 soloCurrentGridX = 0;
@@ -108,7 +111,7 @@ public final class GameScreen implements Screen {
     private java.util.List<String> soloNeighborDirs = java.util.List.of();
     private String                 soloRoomType     = "combat";
     private long                   soloSeed         = 0;
-    /** World-space spawn position for solo mode — used by portal travel to warp back to start. */
+    /** World-space spawn position for solo mode â€” used by portal travel to warp back to start. */
     private float                  soloSpawnX       = 0f;
     private float                  soloSpawnY       = 0f;
     /** Hub used for solo travel, including the return route from a mission. */
@@ -116,19 +119,21 @@ public final class GameScreen implements Screen {
     /** Identifies the mission simulation without retaining it after portal travel. */
     private java.lang.ref.WeakReference<GameSimulator> missionWorld;
     private String missionOriginHubId;
-    /** Last hub id for which the HUD hub-identity banner was set — avoids redundant updates. */
+    private boolean pendingMissionReturn;
+    private boolean pendingMissionBoard;
+    /** Last hub id for which the HUD hub-identity banner was set â€” avoids redundant updates. */
     private String                 prevHubIdForBanner = "";
     /** Records per-frame inputs in solo mode when -Dninja.record=true is set. */
     private final com.indieniinja.sim.InputRecorder soloRecorder = new com.indieniinja.sim.InputRecorder();
-    /** Non-null during replay playback — drives inputs instead of the keyboard. */
+    /** Non-null during replay playback â€” drives inputs instead of the keyboard. */
     private com.indieniinja.sim.ReplayPlayer soloReplay;
     /** Absolute path to the .ndjson replay file to load on show(), or null for live play. */
     private final String replayPath;
 
-    // ── Content registry (shared between sim + renderer) ─────────────────────
+    // â”€â”€ Content registry (shared between sim + renderer) â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
     private ContentRegistry clientContentRegistry;
 
-    // ── Developer console (dev builds only) ──────────────────────────────────
+    // â”€â”€ Developer console (dev builds only) â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
     private final DevConsole devConsole = new DevConsole();
     /**
      * Console text-input bridge.
@@ -143,7 +148,7 @@ public final class GameScreen implements Screen {
         }
     };
 
-    // ── Rendering subsystems ──────────────────────────────────────────────────
+    // â”€â”€ Rendering subsystems â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
     private AnimationRegistry anims;
     private BlobTileSet       blobTileSet;
     private int               currentBiomeIndex = 0;  // active biome for current room (S0)
@@ -154,13 +159,13 @@ public final class GameScreen implements Screen {
     private HudRenderer       hudRenderer;
     private ParticleSystem    particleSystem;
 
-    // ── Pause overlay ─────────────────────────────────────────────────────────
+    // â”€â”€ Pause overlay â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
     private PauseScreen pauseScreen;
     private boolean     paused = false;
     private boolean     scriptedLossOverlay = false;
     private float       scriptedLossCollapseTimer = 0f;
 
-    // ── Campaign / missions / dialogue / save ─────────────────────────────────
+    // â”€â”€ Campaign / missions / dialogue / save â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
     private StoryManager    storyManager;
     private MissionManager  missionManager;
     private DialogueManager dialogueManager;
@@ -173,22 +178,22 @@ public final class GameScreen implements Screen {
             new com.indieniinja.client.game.cutscene.CutsceneEntityOverrides();
     private boolean cutscenePlayerLocked = false;
 
-    // ── Inventory / shop / minimap overlays ──────────────────────────────────
+    // â”€â”€ Inventory / shop / minimap overlays â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
     private InventoryOverlay inventoryOverlay;
     private ShopOverlay      shopOverlay;
     private com.indieniinja.client.ui.CraftingOverlay craftingOverlay;
     private MinimapRenderer  minimapRenderer;
-    /** Latest shop states from full snapshot — keyed by npc_id. */
+    /** Latest shop states from full snapshot â€” keyed by npc_id. */
     private final java.util.Map<String, ShopState> latestShopStates = new java.util.LinkedHashMap<>();
     /** Cached world room list from the most recent full snapshot (empty on delta frames). */
     private java.util.List<WorldRoomDescriptor> cachedWorldRooms = java.util.List.of();
     /** Cached portal list from the most recent full snapshot. */
     private java.util.List<com.indieniinja.network.PortalState> cachedPortals = java.util.List.of();
-    /** Stable enemy list — updated on full snapshots, delta-merged otherwise; used by minimap. */
+    /** Stable enemy list â€” updated on full snapshots, delta-merged otherwise; used by minimap. */
     private java.util.List<com.indieniinja.network.EnemyState>  cachedEnemies  = java.util.List.of();
-    /** Stable pickup list — same lifecycle as cachedEnemies. */
+    /** Stable pickup list â€” same lifecycle as cachedEnemies. */
     private java.util.List<com.indieniinja.network.PickupState> cachedPickups  = java.util.List.of();
-    /** Tile grids keyed "gx,gy" — generated in buildMegamap; consumed by minimap tile-detail. */
+    /** Tile grids keyed "gx,gy" â€” generated in buildMegamap; consumed by minimap tile-detail. */
     private final java.util.Map<String, byte[][]> cachedTileGrids = new java.util.HashMap<>();
     /** Rooms the local player has visited (entered at least once). */
     private final java.util.Set<String> visitedRooms = new java.util.HashSet<>();
@@ -201,21 +206,21 @@ public final class GameScreen implements Screen {
     /** Whether quick-map and full-map share at least one key (tap/hold behavior). */
     private boolean sharedMapBinding = true;
 
-    // ── Debug ─────────────────────────────────────────────────────────────────
-    /** Toggle with H key — draws physics AABB outlines over all entities. */
+    // â”€â”€ Debug â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+    /** Toggle with H key â€” draws physics AABB outlines over all entities. */
     private boolean debugHitboxes = false;
-    /** Toggle with F1 key — launcher-friendly controls panel. */
+    /** Toggle with F1 key â€” launcher-friendly controls panel. */
     private boolean showControlsOverlay = false;
-    /** Toggle with F3 key — runtime telemetry panel for playtesting. */
+    /** Toggle with F3 key â€” runtime telemetry panel for playtesting. */
     private boolean showDebugOverlay = false;
     private com.badlogic.gdx.graphics.glutils.ShapeRenderer hitboxRenderer;
 
-    // ── Audio ─────────────────────────────────────────────────────────────────
+    // â”€â”€ Audio â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
     private AudioManager audioManager;
     private MusicManager musicManager;
-    /** Previous animState per player slot — for state-transition SFX detection. */
+    /** Previous animState per player slot â€” for state-transition SFX detection. */
     private final java.util.Map<Integer,String>  prevAnimState = new java.util.HashMap<>();
-    /** Previous health per player slot — for hurt/death SFX detection. */
+    /** Previous health per player slot â€” for hurt/death SFX detection. */
     private final java.util.Map<Integer,Integer> prevHealth    = new java.util.HashMap<>();
     /** Last local stance logged for playtest trace transitions. */
     private String lastLoggedStanceMode = null;
@@ -224,15 +229,15 @@ public final class GameScreen implements Screen {
     /** Last local lantern band logged for playtest trace transitions. */
     private int lastLoggedLanternBand = Integer.MIN_VALUE;
 
-    /** Most recently received snapshot — retained between frames for overlay input. */
+    /** Most recently received snapshot â€” retained between frames for overlay input. */
     private WorldSnapshot prevSnap = null;
 
-    // ── Mission progress tracking (Loop 18) ──────────────────────────────────
-    /** Enemy IDs seen last frame — diff used to detect kills for mission objectives. */
+    // â”€â”€ Mission progress tracking (Loop 18) â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+    /** Enemy IDs seen last frame â€” diff used to detect kills for mission objectives. */
     private final java.util.Set<String>           prevEnemyIds  = new java.util.HashSet<>();
-    /** Boss alive state last frame — transition true→false signals defeat. */
+    /** Boss alive state last frame â€” transition trueâ†’false signals defeat. */
     private final java.util.Map<String, Boolean>  prevBossAlive = new java.util.HashMap<>();
-    /** Local player inventory totals from previous frame — diff used for collect_items objectives. */
+    /** Local player inventory totals from previous frame â€” diff used for collect_items objectives. */
     private final java.util.Map<String, Integer>  prevInventoryTotals = new java.util.HashMap<>();
     private int prevInventoryCurrency = 0;
     private boolean prevInventoryBaselineReady = false;
@@ -256,8 +261,8 @@ public final class GameScreen implements Screen {
 
     private record MissionContactVolume(String id, float x, float y, float width, float height, String source) {}
 
-    // ── Ability unlock toasts (Loop 20) ──────────────────────────────────────
-    /** Abilities seen last frame for local player — new entries trigger toast notification. */
+    // â”€â”€ Ability unlock toasts (Loop 20) â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+    /** Abilities seen last frame for local player â€” new entries trigger toast notification. */
     private final java.util.Set<String> prevLocalAbilities = new java.util.HashSet<>();
     /** One-shot onboarding toasts for first-launch guidance. */
     private int onboardingToastStage = 0;
@@ -267,13 +272,8 @@ public final class GameScreen implements Screen {
     /** Active multiplayer mission pickup seed contract tracked client-side for lifecycle clear events. */
     private String multiplayerMissionPickupSeedMissionId = "";
 
-    /**
-     * Remove Linzi from the live sim if the four villager q1 missions aren't all complete.
-     * Called after save restore so story flags are populated before the check runs.
-     * When the player returns from the final villager mission, initializeSoloSimulation
-     * re-spawns Linzi and this check passes — no re-add needed.
-     */
-    private void gateLinziSpawnBehindVillagerQuests() {
+    /** Linzi joins the hub once all four villager quests are complete. */
+    private void applyNpcStoryGates() {
         if (localSim == null || storyManager == null) return;
         boolean allDone =
             "true".equals(storyManager.getFlag("samson_q1_complete", ""))
@@ -325,12 +325,12 @@ public final class GameScreen implements Screen {
     }
 
 
-    // ── Fixed-timestep state ──────────────────────────────────────────────────
+    // â”€â”€ Fixed-timestep state â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
     private float accumulator     = 0f;
     private int   localSlot       = 0;
     private long  loadedSeed      = Long.MIN_VALUE;   // tracks which seed we've generated tiles for
     private java.util.List<String> loadedNeighborDirs = java.util.List.of();
-    /** Previous room grid position — used to detect same-hub room crossings. */
+    /** Previous room grid position â€” used to detect same-hub room crossings. */
     private int   prevRoomGridX   = Integer.MIN_VALUE;
     private int   prevRoomGridY   = Integer.MIN_VALUE;
     /**
@@ -342,7 +342,7 @@ public final class GameScreen implements Screen {
     private final InputCommand latchedRealtimeInput = new InputCommand();
     private final java.util.Map<Integer, InputCommand> soloStepInputs = new java.util.HashMap<>(1);
 
-    // ── Megamap state ─────────────────────────────────────────────────────────
+    // â”€â”€ Megamap state â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
     /** Number of rooms in the built megamap (0 = not built yet). */
     private int     megamapRoomCount = 0;
     /** Grid coordinate of the top-left room in the megamap. */
@@ -381,13 +381,13 @@ public final class GameScreen implements Screen {
         this.saveSlot   = saveSlot;
     }
 
-    // ── Screen lifecycle ──────────────────────────────────────────────────────
+    // â”€â”€ Screen lifecycle â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 
     @Override
     public void show() {
         batch       = new SpriteBatch();
         camera      = new GameCamera(Gdx.graphics.getWidth(), Gdx.graphics.getHeight());
-        // Snap to spawn area. Base floor PLATFORM at row 126 → y=4032.
+        // Snap to spawn area. Base floor PLATFORM at row 126 â†’ y=4032.
         // Camera centres on the player's expected position (centre-x, base-floor level).
         camera.snapTo(
             LEVEL_COLS * PhysicsConstants.TILE_SIZE / 2f,   // centre horizontally
@@ -458,7 +458,7 @@ public final class GameScreen implements Screen {
 
         if (soloMode) {
             if (replayPath != null) {
-                // Replay playback — load the file, seed the sim from the recording header.
+                // Replay playback â€” load the file, seed the sim from the recording header.
                 try {
                     soloReplay = com.indieniinja.sim.ReplayPlayer.load(java.nio.file.Paths.get(replayPath));
                     initializeSoloSimulation(soloReplay.seed(), false);
@@ -469,7 +469,7 @@ public final class GameScreen implements Screen {
                     initializeSoloSimulation(System.currentTimeMillis(), false);
                 }
             } else {
-                // Offline path — build local sim world immediately (may be replaced by saved seed below).
+                // Offline path â€” build local sim world immediately (may be replaced by saved seed below).
                 initializeSoloSimulation(System.currentTimeMillis(), Boolean.getBoolean("ninja.record"));
             }
         } else {
@@ -484,15 +484,13 @@ public final class GameScreen implements Screen {
             switch (loadResult) {
                 case RECOVERED_FROM_BACKUP -> hudRenderer.notifyToast("Save restored from backup");
                 case FAILED -> hudRenderer.notifyToast(
-                    "Save could not be loaded — kept a copy in corrupt_*.json, starting new");
+                    "Save could not be loaded â€” kept a copy in corrupt_*.json, starting new");
                 default -> { }
             }
         }
         dialogueManager.setStoryContext(storyManager.toConditionContext());
         dialogueOverlay = new DialogueOverlay(dialogueManager);
-        missionSelectOverlay = new MissionSelectOverlay(missionManager);
-        missionSelectOverlay.setOnStartMission(missionId -> startMissionFlow(missionId, "overlay"));
-        missionSelectOverlay.setOnClose(() -> dialogueManager.setStoryContext(storyManager.toConditionContext()));
+        initMissionSelectOverlay();
 
         // Inventory / shop / minimap overlays
         inventoryOverlay = new InventoryOverlay();
@@ -548,6 +546,7 @@ public final class GameScreen implements Screen {
     void initCampaignSystems(FileResolver files) {
         storyManager    = new StoryManager();
         missionManager  = new MissionManager(MissionDefinition.loadAll(files.resolve("data/missions.json")));
+        if (soloMode) missionManager.setStoryFlagLookup(storyManager::hasFlag);
         missionLocationTriggers = MissionLocationTriggerRegistry.load(
             files.resolve("data/mission_location_triggers.json"));
         java.util.List<String> missingReachObjectives =
@@ -608,10 +607,10 @@ public final class GameScreen implements Screen {
             multiplayerMissionPickupSeedMissionId = "";
             saveManager.markDirty();
         });
+        applyNpcStoryGates();
     }
 
     private void startSoloCampaign() {
-        gateLinziSpawnBehindVillagerQuests();
         if (replayPath == null && cutsceneTriggerRouter != null) {
             cutsceneTriggerRouter.onCampaignStart();
         }
@@ -622,7 +621,7 @@ public final class GameScreen implements Screen {
         delta = Math.min(delta, MAX_FRAME_TIME);
         if (musicManager != null) musicManager.update(delta);
 
-        // ── Consume slot assignment from SERVER_HELLO ─────────────────────────
+        // â”€â”€ Consume slot assignment from SERVER_HELLO â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
         int pendingSlot = stateBuffer.pollPendingLocalSlot();
         if (pendingSlot >= 0) {
             log.info("[GameScreen] Local slot assigned: {}", pendingSlot);
@@ -640,7 +639,7 @@ public final class GameScreen implements Screen {
         boolean consoleVisible = devConsole.isVisible();
         boolean scriptedLossConsumed = !consoleVisible && handleScriptedLossOverlayInput();
 
-        // ── Overlay input priority: crafting > shop > inventory > dialogue > game
+        // â”€â”€ Overlay input priority: crafting > shop > inventory > dialogue > game
         // Use prevSnap (last frame's snapshot) since this frame's snap hasn't been polled yet.
         PlayerState prevLocal = prevSnap == null ? null : findPlayerBySlot(prevSnap.players, localSlot);
         boolean craftConsumed = false;
@@ -652,7 +651,7 @@ public final class GameScreen implements Screen {
             invConsumed   = !craftConsumed && !shopConsumed && inventoryOverlay.handleInput();
         }
 
-        // ── Dialogue input (consumes keys when dialogue is open) ─────────────
+        // â”€â”€ Dialogue input (consumes keys when dialogue is open) â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
         boolean dialogueConsumed = !scriptedLossConsumed && !consoleVisible
             && !shopConsumed && !invConsumed && dialogueOverlay.handleInput();
         boolean missionOverlayConsumed = !scriptedLossConsumed && !consoleVisible
@@ -660,7 +659,7 @@ public final class GameScreen implements Screen {
             && !dialogueConsumed
             && missionSelectOverlay.handleInput(storyManager.currentAct().wire());
 
-        // ── I key: toggle inventory (when no other overlay active) ────────────
+        // â”€â”€ I key: toggle inventory (when no other overlay active) â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
         if (!consoleVisible && !shopConsumed && !invConsumed && !dialogueConsumed && !missionOverlayConsumed && !paused
                 && keyBindings.isJustPressed("inventory")) {
             inventoryOverlay.toggle();
@@ -669,7 +668,7 @@ public final class GameScreen implements Screen {
                 && keyBindings.isJustPressed("mission_menu")) {
             openMissionSelectOverlay("hotkey_o");
         }
-        // ── TAB key: tap=quick map toggle, hold=full map while held ──────────
+        // â”€â”€ TAB key: tap=quick map toggle, hold=full map while held â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
         if (!consoleVisible && !shopConsumed && !invConsumed && !dialogueConsumed && !missionOverlayConsumed && !paused) {
             boolean fullMapDown = keyBindings.isHeld("fullmap");
             if (sharedMapBinding) {
@@ -720,11 +719,11 @@ public final class GameScreen implements Screen {
             fullMapHoldActive = false;
         }
 
-        // ── ESC toggles pause (only when no overlay active) ───────────────────
+        // â”€â”€ ESC toggles pause (only when no overlay active) â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
         boolean anyOverlay = scriptedLossConsumed || craftConsumed || shopConsumed || invConsumed
             || dialogueConsumed || missionOverlayConsumed || consoleVisible;
 
-        // ── H key: toggle hitbox debug overlay ───────────────────────────────
+        // â”€â”€ H key: toggle hitbox debug overlay â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
         if (!anyOverlay && !paused && keyBindings.isJustPressed("toggle_hitboxes")) {
             debugHitboxes = !debugHitboxes;
             log.info("[Debug] hitbox overlay {}", debugHitboxes ? "enabled" : "disabled");
@@ -737,7 +736,7 @@ public final class GameScreen implements Screen {
             showDebugOverlay = !showDebugOverlay;
             log.info("[Debug] telemetry overlay {}", showDebugOverlay ? "enabled" : "disabled");
         }
-        // F9: toggle all abilities on/off (solo mode only — playtest helper)
+        // F9: toggle all abilities on/off (solo mode only â€” playtest helper)
         if (!anyOverlay && !paused && soloMode && Gdx.input.isKeyJustPressed(Input.Keys.F9)) {
             toggleDebugAbilities();
         }
@@ -788,8 +787,8 @@ public final class GameScreen implements Screen {
             }
         }
 
-        // ── Hub/world transition (portal or arcade depth advance): full reset ────
-        // Same-hub room crossings do NOT send WORLD_TRANSITION — they are handled
+        // â”€â”€ Hub/world transition (portal or arcade depth advance): full reset â”€â”€â”€â”€
+        // Same-hub room crossings do NOT send WORLD_TRANSITION â€” they are handled
         // smoothly via prevRoomGridX/Y detection in the snapshot path below.
         if (stateBuffer.pollZoneTransition()) {
             megamapStale       = true;
@@ -830,32 +829,32 @@ public final class GameScreen implements Screen {
         if (snap != null) cutsceneEntityOverrides.apply(snap);
         applyScriptedLossCollapseState(snap, delta);
 
-        // ── Mission timer + auto-save ─────────────────────────────────────────
-        missionManager.tick(delta);
+        // â”€â”€ Mission timer + auto-save â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+        tickMissionTimer(delta);
         if (cutsceneManager != null) cutsceneManager.tick(delta);
         saveManager.tick(delta);
 
-        // ── Audio: state-transition SFX ──────────────────────────────────────
+        // â”€â”€ Audio: state-transition SFX â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
         if (snap != null) tickAudio(snap);
 
-        // ── Mission objective progress (enemy kills, boss defeat) ────────────
+        // â”€â”€ Mission objective progress (enemy kills, boss defeat) â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
         tickCampaignLogic(delta, snap);
 
-        // ── E-key: interact with nearest interactable NPC or portal ─────────────
+        // â”€â”€ E-key: interact with nearest interactable NPC or portal â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
         if (!anyOverlay && !paused && snap != null
                 && keyBindings.isJustPressed("interact")) {
             handleInteract(snap);
         }
 
         if (snap != null) {
-            // ── Room change detection (for cache clearing and minimap fog) ────────
+            // â”€â”€ Room change detection (for cache clearing and minimap fog) â”€â”€â”€â”€â”€â”€â”€â”€
             // With unified world-space the player simply walks across room boundaries
-            // without any zone transition — detect room change from roomGridX/Y
+            // without any zone transition â€” detect room change from roomGridX/Y
             // to keep entity caches and fog-of-war consistent.
             boolean roomChanged = (snap.roomGridX != prevRoomGridX || snap.roomGridY != prevRoomGridY)
                                   && prevRoomGridX != Integer.MIN_VALUE;
             if (roomChanged) {
-                // megamapStale intentionally NOT set here — the unified world tiles don't
+                // megamapStale intentionally NOT set here â€” the unified world tiles don't
                 // change when the player crosses a room boundary; only hub transitions
                 // (WORLD_TRANSITION) need a megamap rebuild.
                 prevEnemyIds.clear();         // avoid false kill counts across rooms
@@ -865,48 +864,48 @@ public final class GameScreen implements Screen {
                 cachedPortals = java.util.List.of();
                 cachedEnemies = java.util.List.of();
                 cachedPickups = java.util.List.of();
-                // Room entry is a meaningful checkpoint — trigger auto-save
+                // Room entry is a meaningful checkpoint â€” trigger auto-save
                 if (saveManager != null) saveManager.markDirty();
                 PlayerState lp = findPlayerBySlotOrFirst(snap.players, localSlot);
                 float px = lp != null ? lp.posX : 0f;
                 float py = lp != null ? lp.posY : 0f;
-                log.info("[Playtest][Room] changed hub={} ({},{})→({},{}) pos=({}, {})",
+                log.info("[Playtest][Room] changed hub={} ({},{})â†’({},{}) pos=({}, {})",
                     snap.hubId, prevRoomGridX, prevRoomGridY, snap.roomGridX, snap.roomGridY,
                     (int) px, (int) py);
-                // No camera snap needed — entities are already in world-space so the
+                // No camera snap needed â€” entities are already in world-space so the
                 // camera spring-lerp follows the player's continuous position naturally.
             }
             prevRoomGridX = snap.roomGridX;
             prevRoomGridY = snap.roomGridY;
 
-            // ── Mark current room as visited (fog of war) ─────────────────────
+            // â”€â”€ Mark current room as visited (fog of war) â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
             visitedRooms.add(snap.roomGridX + "," + snap.roomGridY);
 
-            // ── Keep stable entity caches for minimap (full snapshots only) ───
+            // â”€â”€ Keep stable entity caches for minimap (full snapshots only) â”€â”€â”€
             if (!snap.isDelta) {
                 cachedEnemies = snap.enemies;
                 cachedPickups = snap.pickups;
             }
 
-            // ── Update shop states cache (full snapshots have non-empty shopStates) ─
+            // â”€â”€ Update shop states cache (full snapshots have non-empty shopStates) â”€
             if (!snap.shopStates.isEmpty()) {
                 for (ShopState ss : snap.shopStates) latestShopStates.put(ss.npcId, ss);
             }
 
-            // ── Hub state → StoryManager → Act FSM ───────────────────────────
+            // â”€â”€ Hub state â†’ StoryManager â†’ Act FSM â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
             if (snap.hubState != null && !snap.hubState.isEmpty()) {
                 storyManager.onHubStateUpdate(snap.hubState);
                 dialogueManager.setStoryContext(storyManager.toConditionContext());
             }
 
-            // ── Zone BGM: trigger cross-fade on hub or act change ─────────────
+            // â”€â”€ Zone BGM: trigger cross-fade on hub or act change â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
             if (musicManager != null) {
                 String snapHub = snap.hubId != null ? snap.hubId : "";
                 int    snapAct = storyManager != null ? storyManager.currentAct().wire() : 0;
                 musicManager.playZone(snapHub, snapAct);
             }
 
-            // ── Hub identity banner (campaign mode) ───────────────────────────
+            // â”€â”€ Hub identity banner (campaign mode) â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
             String snapHubId = snap.hubId != null ? snap.hubId : "";
             if (hudRenderer != null && !snapHubId.equals(prevHubIdForBanner)) {
                 prevHubIdForBanner = snapHubId;
@@ -915,24 +914,24 @@ public final class GameScreen implements Screen {
                 hudRenderer.setHubIdentity(hubDef.displayName(), hubTimeOfDay(snapHubId));
             }
 
-            // ── Cache world rooms from full snapshots (empty on delta frames) ──
+            // â”€â”€ Cache world rooms from full snapshots (empty on delta frames) â”€â”€
             if (!snap.worldRooms.isEmpty()) {
                 cachedWorldRooms = snap.worldRooms;
             }
 
-            // ── Cache portal list from full snapshots ─────────────────────────
+            // â”€â”€ Cache portal list from full snapshots â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
             if (!snap.portals.isEmpty()) {
                 cachedPortals = snap.portals;
             }
 
             logLocalPlaytestState(snap);
 
-            // ── Megamap: build stitched world tilemap when full room list arrives ─
+            // â”€â”€ Megamap: build stitched world tilemap when full room list arrives â”€
             // Rebuild if: room count changed (new hub) OR stale flag set (zone transition).
             if (!snap.worldRooms.isEmpty() && (megamapStale || snap.worldRooms.size() != megamapRoomCount)) {
                 megamapStale = false;
                 buildMegamap(snap.worldRooms);
-                // Snap camera to player's world-space position directly —
+                // Snap camera to player's world-space position directly â€”
                 // entities are in world-space so posX/Y are already the correct target.
                 if (!snap.players.isEmpty()) {
                     PlayerState snapLocal = findPlayerBySlotOrFirst(snap.players, localSlot);
@@ -940,7 +939,7 @@ public final class GameScreen implements Screen {
                 }
             }
 
-            // ── Single-room fallback: generate tiles for current room only ───────
+            // â”€â”€ Single-room fallback: generate tiles for current room only â”€â”€â”€â”€â”€â”€â”€
             // Used until the first full snapshot (with worldRooms) arrives, and as
             // a safety net when worldRooms is missing.
             if (megamapRoomCount == 0) {
@@ -967,7 +966,7 @@ public final class GameScreen implements Screen {
                         parallaxRenderer.loadBiome(
                             parallaxSetFor(biomeIdx),
                             com.badlogic.gdx.Gdx.files.internal("assets"));
-                        // S4 — decoration layer (client-side only, never sent over wire)
+                        // S4 â€” decoration layer (client-side only, never sent over wire)
                         DecorationGenerator.DecoRuleSet decoRules =
                             loadDecoRuleSet(decoSetFor(biomeIdx));
                         byte[][] decoGrid = DecorationGenerator.generate(
@@ -982,8 +981,8 @@ public final class GameScreen implements Screen {
                 }
             }
 
-            // ── Camera follow ─────────────────────────────────────────────────
-            // Entities and player are in world-space — follow posX/Y directly.
+            // â”€â”€ Camera follow â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+            // Entities and player are in world-space â€” follow posX/Y directly.
             if (!snap.players.isEmpty()) {
                 PlayerState local = findPlayerBySlotOrFirst(snap.players, localSlot);
                 if (!camera.isCutsceneOverrideActive()) {
@@ -996,7 +995,7 @@ public final class GameScreen implements Screen {
             }
         }
 
-        // ── Render world ──────────────────────────────────────────────────────
+        // â”€â”€ Render world â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
         Gdx.gl.glClearColor(0.08f, 0.08f, 0.12f, 1f);
         Gdx.gl.glClear(GL20.GL_COLOR_BUFFER_BIT);
 
@@ -1004,7 +1003,7 @@ public final class GameScreen implements Screen {
 
         batch.setProjectionMatrix(camera.cam.combined);
 
-        // Pass 0 — update Lantern vignette intensity from local player state (M4)
+        // Pass 0 â€” update Lantern vignette intensity from local player state (M4)
         if (snap != null) {
             for (com.indieniinja.network.PlayerState lp : snap.players) {
                 if (lp.slot == localSlot) {
@@ -1014,18 +1013,18 @@ public final class GameScreen implements Screen {
             }
         }
 
-        // Pass 0b — parallax background (S3): screen-space strips behind all world content.
+        // Pass 0b â€” parallax background (S3): screen-space strips behind all world content.
         // ParallaxRenderer wraps its own begin/end and restores the projection afterward.
         parallaxRenderer.render(batch, camera);
 
-        // Pass 1 — tiles: megamap tiles are already in world-space coords, identity transform.
+        // Pass 1 â€” tiles: megamap tiles are already in world-space coords, identity transform.
         batch.setProjectionMatrix(camera.cam.combined);
         batch.setTransformMatrix(entityTransform.idt());
         batch.begin();
             chunkRenderer.render(batch, camera);
         batch.end();
 
-        // Pass 2 — entities: already in world-space, identity transform.
+        // Pass 2 â€” entities: already in world-space, identity transform.
         batch.setTransformMatrix(entityTransform.idt());
         batch.begin();
             entityRenderer.render(batch, snap, delta);
@@ -1034,7 +1033,7 @@ public final class GameScreen implements Screen {
 
         entityRenderer.pruneEntities(snap);
 
-        // Pass 2c — Debug hitbox overlay (H key toggle).
+        // Pass 2c â€” Debug hitbox overlay (H key toggle).
         if (debugHitboxes && snap != null) {
             Gdx.gl.glEnable(com.badlogic.gdx.graphics.GL20.GL_BLEND);
             hitboxRenderer.setProjectionMatrix(camera.cam.combined);
@@ -1055,17 +1054,17 @@ public final class GameScreen implements Screen {
             Gdx.gl.glDisable(com.badlogic.gdx.graphics.GL20.GL_BLEND);
         }
 
-        // Pass 2b — Lantern vignette (screen-space overlay drawn after world, before HUD) (M4)
+        // Pass 2b â€” Lantern vignette (screen-space overlay drawn after world, before HUD) (M4)
         chunkRenderer.renderVignette(hudRenderer.shapeRenderer(),
             Gdx.graphics.getWidth(), Gdx.graphics.getHeight());
 
         hudRenderer.render(snap, soloMode || stateBuffer.isConnected(),
             Gdx.graphics.getFramesPerSecond(), localSlot);
 
-        // ── Ability unlock toasts ─────────────────────────────────────────────
+        // â”€â”€ Ability unlock toasts â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
         hudRenderer.renderToasts(delta);
 
-        // ── Dialogue overlay (rendered on top of HUD, below pause) ────────────
+        // â”€â”€ Dialogue overlay (rendered on top of HUD, below pause) â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
         if (dialogueManager.isActive()) {
             batch.setProjectionMatrix(hudRenderer.screenProjection());
             batch.begin();
@@ -1082,7 +1081,7 @@ public final class GameScreen implements Screen {
             batch.setProjectionMatrix(camera.cam.combined);
         }
 
-        // ── Minimap overlay (quick/full modes) ───────────────────────────────
+        // â”€â”€ Minimap overlay (quick/full modes) â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
         if (minimapRenderer.isVisible() && !cachedWorldRooms.isEmpty()) {
             WorldSnapshot snapForMap = snap != null ? snap : prevSnap;
             PlayerState localForMap = snapForMap != null
@@ -1107,7 +1106,7 @@ public final class GameScreen implements Screen {
             batch.setProjectionMatrix(camera.cam.combined);
         }
 
-        // ── Inventory overlay (screen-space, centre) ──────────────────────────
+        // â”€â”€ Inventory overlay (screen-space, centre) â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
         if (inventoryOverlay.isVisible() && snap != null) {
             PlayerState localInv = findPlayerBySlotOrFirst(snap.players, localSlot);
             batch.setProjectionMatrix(hudRenderer.screenProjection());
@@ -1117,7 +1116,7 @@ public final class GameScreen implements Screen {
             batch.setProjectionMatrix(camera.cam.combined);
         }
 
-        // ── Shop overlay (screen-space, centre) ───────────────────────────────
+        // â”€â”€ Shop overlay (screen-space, centre) â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
         if (shopOverlay.isVisible() && snap != null) {
             PlayerState localShop = findPlayerBySlotOrFirst(snap.players, localSlot);
             batch.setProjectionMatrix(hudRenderer.screenProjection());
@@ -1127,7 +1126,7 @@ public final class GameScreen implements Screen {
             batch.setProjectionMatrix(camera.cam.combined);
         }
 
-        // ── Death / respawn overlay ───────────────────────────────────────────
+        // â”€â”€ Death / respawn overlay â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
         if (snap != null) {
             PlayerState localPlayer = findPlayerBySlot(snap.players, localSlot);
             if (localPlayer != null && localPlayer.isDead) {
@@ -1145,19 +1144,19 @@ public final class GameScreen implements Screen {
             hudRenderer.renderDebugOverlay(snap, localSlot, soloMode || stateBuffer.isConnected(), gameMode);
         }
 
-        // ── Pause overlay (rendered on top) ───────────────────────────────────
+        // â”€â”€ Pause overlay (rendered on top) â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
         if (paused) {
             pauseScreen.render(delta);
         }
 
-        // ── Dev console (topmost layer — always rendered last) ────────────────
+        // â”€â”€ Dev console (topmost layer â€” always rendered last) â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
         batch.setProjectionMatrix(hudRenderer.screenProjection());
         int sw = Gdx.graphics.getWidth();
         int sh = Gdx.graphics.getHeight();
         devConsole.render(batch, sw, sh);
         devConsole.renderFpsOverlay(batch, sw, sh);
 
-        // ── Persist snapshot for next frame's overlay input handling ──────────
+        // â”€â”€ Persist snapshot for next frame's overlay input handling â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
         if (snap != null) prevSnap = snap;
     }
 
@@ -1208,19 +1207,19 @@ public final class GameScreen implements Screen {
                 float poCy = portal.y + portal.height * 0.5f;
                 float dx = pcx - poCx, dy = pcy - poCy;
                 if (dx * dx + dy * dy <= 56f * 56f) {
-                    boolean missionExitPortal = missionManager.isActive() && isMissionExitPortal(portal, snap);
-                    if (missionExitPortal) {
+                    boolean missionExitPortal = isMissionExitPortal(portal, snap)
+                        && (missionManager.isActive() || pendingMissionReturn);
+                    if (missionExitPortal && missionManager.isActive()) {
                         if (missionManager.isExitLocked()) {
                             log.info("[Mission] exit blocked until objectives are complete");
                             portalTriggered = true;
                             break;
                         }
                         completeActiveMissionWithCutsceneTrigger();
-                        if (saveManager != null) saveManager.markDirty();
                         missionReachedLocations.clear();
                         missionActivatedSwitches.clear();
                         missionTriggerMissionId = "";
-                        log.info("[Mission] completed on exit contact before portal travel");
+                        log.info("[Mission] completed by using exit portal");
                     }
                     String transitionType = missionExitPortal
                         ? PORTAL_TRANSITION_MISSION_RETURN
@@ -1278,14 +1277,15 @@ public final class GameScreen implements Screen {
                     if (inventoryOverlay != null) inventoryOverlay.hide();
                     if (shopOverlay != null) shopOverlay.hide();
                     if (craftingOverlay != null) craftingOverlay.open();
-                } else if ("mission_giver".equals(closestNpc.npcType)) {
+                } else if (!soloMode && "mission_giver".equals(closestNpc.npcType)) {
+                    missionManager.onNpcTalkedTo(closestNpc.characterId);
                     openMissionSelectOverlay("npc_mission_giver");
                 } else {
                     String dialogueId = npcDialogueId(closestNpc.npcType, closestNpc.characterId);
-                    boolean cutsceneStarted = triggerNpcCutscene(closestNpc);
-                    if (!cutsceneStarted) {
+                    boolean dialogueStarted = triggerNpcCutscene(closestNpc);
+                    if (!dialogueStarted) {
                         dialogueManager.setStoryContext(storyManager.toConditionContext());
-                        dialogueManager.startNpcDialogue(dialogueId);
+                        dialogueStarted = dialogueManager.startNpcDialogue(dialogueId);
                     }
                     // Advance TALK_TO_NPC objectives for named characters.
                     // characterId matches the location field in mission objectives
@@ -1293,12 +1293,31 @@ public final class GameScreen implements Screen {
                     if (closestNpc.characterId != null && !closestNpc.characterId.isEmpty()) {
                         missionManager.onNpcTalkedTo(closestNpc.characterId);
                     }
+                    if ("mission_giver".equals(closestNpc.npcType)) {
+                        if (dialogueStarted) pendingMissionBoard = true;
+                        else openMissionSelectOverlay("npc_mission_giver");
+                    }
                 }
             }
         }
     }
 
+    /**
+     * Advances the active mission's timer. Cutscenes pause it: story beats such as
+     * Samson's yield dialogue must never run out a mission's time limit, because the
+     * mission is only completed when that cutscene finishes.
+     */
+    void tickMissionTimer(float delta) {
+        if (cutsceneManager != null && cutsceneManager.isActive()) return;
+        missionManager.tick(delta);
+    }
+
     void tickCampaignLogic(float dt, WorldSnapshot snap) {
+        if (pendingMissionBoard && !dialogueManager.isActive() && !cutsceneManager.isActive()) {
+            pendingMissionBoard = false;
+            openMissionSelectOverlay("npc_mission_giver");
+        }
+        deliverPendingMissionRewards();
         if (snap != null) {
             tickMissionProgress(snap);
             tickMissionContactVolumes(snap);
@@ -1318,7 +1337,7 @@ public final class GameScreen implements Screen {
         }
 
         if (!missionManager.isUnlocked(missionId)) {
-            log.warn("[Mission] start blocked — prerequisites not met for '{}'", missionId);
+            log.warn("[Mission] start blocked â€” prerequisites not met for '{}'", missionId);
             return;
         }
         clearPriorMultiplayerMissionPickupContractOnMissionSwitch(missionId);
@@ -1353,11 +1372,80 @@ public final class GameScreen implements Screen {
     }
 
     private void completeActiveMissionWithCutsceneTrigger() {
-        String missionId = missionManager.getActiveMissionId();
-        missionManager.completeMission();
-        if (cutsceneTriggerRouter != null && missionId != null && !missionId.isBlank()) {
-            cutsceneTriggerRouter.onMissionComplete(missionId);
+        MissionManager.MissionCompletion completion = missionManager.completeMission();
+        if (completion == null) return;
+
+        if (soloMode) {
+            pendingMissionReturn = missionWorld != null && missionWorld.get() == localSim;
+            SimPlayer player = localSim == null ? null : localSim.getPlayer(0);
+            if (player != null) {
+                player.inventory.addCurrency(completion.currencyReward());
+            }
+            var pendingItems = saveManager.getSaveData().pendingMissionRewards;
+            completion.itemRewards().forEach((itemId, quantity) -> pendingItems.merge(itemId, quantity, Integer::sum));
+            deliverPendingMissionRewards();
+            if (!pendingItems.isEmpty() && hudRenderer != null) {
+                hudRenderer.notifyToast("MAKE INVENTORY SPACE TO RECEIVE MISSION REWARDS");
+            }
+            if (completion.storyTrigger() != null && !completion.storyTrigger().isBlank()) {
+                setStoryFlagAndTriggerCutscene(completion.storyTrigger(), "true");
+            }
         }
+        if (cutsceneTriggerRouter != null) {
+            cutsceneTriggerRouter.onMissionComplete(completion.missionId());
+        }
+        if (saveManager != null) saveManager.markDirty();
+    }
+
+    private void deliverPendingMissionRewards() {
+        if (!soloMode || saveManager == null || localSim == null) return;
+        var pending = saveManager.getSaveData().pendingMissionRewards;
+        if (pending.isEmpty()) return;
+        SimPlayer player = localSim.getPlayer(0);
+        if (player == null) return;
+
+        for (var it = pending.entrySet().iterator(); it.hasNext();) {
+            var reward = it.next();
+            String itemId = reward.getKey();
+            int quantity = reward.getValue();
+            int deliverable = missionRewardCapacity(player.inventory, itemId, quantity);
+            if (deliverable == 0 || !addMissionRewardItem(player.inventory, itemId, deliverable)) continue;
+            if (deliverable == quantity) it.remove();
+            else reward.setValue(quantity - deliverable);
+            saveManager.markDirty();
+        }
+    }
+
+    private static int missionRewardCapacity(SimInventory inventory, String itemId, int quantity) {
+        ItemDatabase.ItemDef def = ItemDatabase.get(itemId);
+        int maxStack = def == null ? Integer.MAX_VALUE : def.maxStack();
+        int capacity = 0;
+        for (SimInventory.Slot slot : inventory.slots) {
+            int space = slot == null ? maxStack
+                : itemId.equals(slot.itemId()) ? Math.max(0, maxStack - slot.quantity()) : 0;
+            capacity += Math.min(quantity - capacity, space);
+            if (capacity == quantity) break;
+        }
+        return capacity;
+    }
+
+    private static boolean addMissionRewardItem(SimInventory inventory, String itemId, int quantity) {
+        if (ItemDatabase.get(itemId) != null) return inventory.addItem(itemId, quantity);
+
+        // Authored narrative rewards can be carried as quest tokens without a shared item definition.
+        int emptyIndex = -1;
+        for (int i = 0; i < inventory.slots.length; i++) {
+            SimInventory.Slot slot = inventory.slots[i];
+            if (slot == null) {
+                if (emptyIndex == -1) emptyIndex = i;
+            } else if (itemId.equals(slot.itemId())) {
+                inventory.slots[i] = new SimInventory.Slot(itemId, slot.quantity() + quantity, false);
+                return true;
+            }
+        }
+        if (emptyIndex == -1) return false;
+        inventory.slots[emptyIndex] = new SimInventory.Slot(itemId, quantity, false);
+        return true;
     }
 
     private void setStoryFlagAndTriggerCutscene(String key, String value) {
@@ -1399,8 +1487,13 @@ public final class GameScreen implements Screen {
     ) {
         int targetRooms = targetRoomCountForAct(def);
         WorldGraph.WorldShape shape = parseWorldShape(def.shape);
+        PlayerStateForTravel player = capturePlayerState();
+        BossType bossOverride = def.enemyTypes.stream().map(BossType::fromMissionEnemyId)
+            .flatMap(java.util.Optional::stream).findFirst().orElse(null);
         initializeSoloSimulation(seed, Boolean.getBoolean("ninja.record"), targetRooms, shape,
-            "lantern_heights", def.guaranteedBossExit);
+            "lantern_heights", def.guaranteedBossExit, new LevelLayout.BossSelection(def.act, bossOverride));
+        restorePlayerState(player);
+        pendingMissionReturn = false;
         missionWorld = new java.lang.ref.WeakReference<>(localSim);
         missionOriginHubId = originHubId;
         seedSoloMissionObjectivePickups(def, objectiveItemCounts);
@@ -1536,6 +1629,12 @@ public final class GameScreen implements Screen {
         }
     }
 
+    private void initMissionSelectOverlay() {
+        missionSelectOverlay = new MissionSelectOverlay(missionManager);
+        missionSelectOverlay.setOnStartMission(missionId -> startMissionFlow(missionId, "overlay"));
+        missionSelectOverlay.setOnClose(() -> dialogueManager.setStoryContext(storyManager.toConditionContext()));
+    }
+
     private void openMissionSelectOverlay(String reason) {
         if (missionSelectOverlay == null || missionSelectOverlay.isVisible()) return;
         inventoryOverlay.hide();
@@ -1610,7 +1709,6 @@ public final class GameScreen implements Screen {
 
         if (!missionManager.isExitLocked() && playerOverlapsVolume("exit", px, py)) {
             completeActiveMissionWithCutsceneTrigger();
-            if (saveManager != null) saveManager.markDirty();
             missionReachedLocations.clear();
             missionActivatedSwitches.clear();
             missionTriggerMissionId = "";
@@ -2043,7 +2141,7 @@ public final class GameScreen implements Screen {
         return "hub".equalsIgnoreCase(portal.portalType);
     }
 
-    // ── Solo-mode helpers ─────────────────────────────────────────────────────
+    // â”€â”€ Solo-mode helpers â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 
     private void initializeSoloSimulation(long seed, boolean startRecording) {
         initializeSoloSimulation(seed, startRecording, 10, WorldGraph.WorldShape.BLOB, "lantern_heights");
@@ -2058,12 +2156,18 @@ public final class GameScreen implements Screen {
     private void initializeSoloSimulation(
         long seed, boolean startRecording, int roomCount, WorldGraph.WorldShape worldShape, String hubId
     ) {
-        initializeSoloSimulation(seed, startRecording, roomCount, worldShape, hubId, false);
+        int act = storyManager == null ? 0 : storyManager.currentAct().wire();
+        initializeSoloSimulation(seed, startRecording, roomCount, worldShape, hubId, false,
+            new LevelLayout.BossSelection(act, null));
+        soloCurrentHubId = localSim.hubId;
+        missionWorld = null;
+        missionOriginHubId = null;
+        pendingMissionReturn = false;
     }
 
     private void initializeSoloSimulation(
         long seed, boolean startRecording, int roomCount, WorldGraph.WorldShape worldShape,
-        String hubId, boolean bossExit
+        String hubId, boolean bossExit, LevelLayout.BossSelection bossSelection
     ) {
         soloSeed = seed;
         String resolvedHubId = (hubId == null || hubId.isBlank()) ? "central_hub" : hubId;
@@ -2074,10 +2178,10 @@ public final class GameScreen implements Screen {
         WorldGraph.RoomNode startRoom = soloWorldGraph.startRoom();
         soloCurrentGridX = startRoom.gridX;
         soloCurrentGridY = startRoom.gridY;
-        soloRoomType     = startRoom.type.wire();
+        soloRoomType     = soloRoomType(startRoom);
         soloNeighborDirs = new java.util.ArrayList<>(startRoom.neighborDirs());
 
-        LevelLayout layout = LevelLayout.buildUnifiedWorldLayout(soloWorldGraph, resolvedHubId);
+        LevelLayout layout = LevelLayout.buildUnifiedWorldLayout(soloWorldGraph, resolvedHubId, bossSelection);
         if (chunkRenderer == null) {
             megamapW = layout.widthTiles;
             megamapH = layout.heightTiles;
@@ -2086,7 +2190,7 @@ public final class GameScreen implements Screen {
         localSim.setContentRegistry(clientContentRegistry);
         devConsole.setSimulator(localSim);
         localSim.setMode(com.indieniinja.sim.GameMode.CAMPAIGN, 0, 0);
-        localSim.setDarkArea(true);  // solo dungeon is always dark — lantern decays
+        localSim.setDarkArea(true);  // solo dungeon is always dark â€” lantern decays
         soloSpawnX = layout.spawnX;
         soloSpawnY = layout.spawnY;
 
@@ -2112,12 +2216,18 @@ public final class GameScreen implements Screen {
         missionActivatedSwitches.clear();
         missionTriggerMissionId = "";
 
+        applyNpcStoryGates();
         WorldSnapshot initSnap = localSim.getSnapshot(localFrame++);
         stampSoloFields(initSnap);
         if (stateBuffer != null) {
             stateBuffer.update(initSnap);
             stateBuffer.markConnected();
         }
+    }
+
+    private String soloRoomType(WorldGraph.RoomNode room) {
+        return soloWorldGraph.bossExit() && room == soloWorldGraph.exitRoom()
+            ? WorldGraph.RoomType.BOSS.wire() : room.type.wire();
     }
 
     private void refreshSoloWorldRoomCache() {
@@ -2128,7 +2238,7 @@ public final class GameScreen implements Screen {
             d.gridX        = r.gridX;
             d.gridY        = r.gridY;
             d.seed         = r.seed;
-            d.roomType     = r.type.wire();
+            d.roomType     = soloRoomType(r);
             d.neighborDirs = new java.util.ArrayList<>(r.neighborDirs());
             d.biomeIndex   = r.biomeIndex;
             soloRooms.add(d);
@@ -2147,21 +2257,29 @@ public final class GameScreen implements Screen {
         if (save == null) return;
 
         MissionDefinition activeMission = missionManager.getActiveDefinition();
-        if (save.missionWorldSeed != 0L && activeMission != null) {
+        boolean savedInMissionWorld = save.missionWorldSeed != 0L;
+        if (savedInMissionWorld && activeMission != null) {
+            soloCurrentHubId = missionReturnHubId(save.soloCurrentHubId, save.missionOriginHubId);
             rebuildSoloWorldForMission(activeMission, null, save.missionWorldSeed, save.missionOriginHubId);
             attachMissionRuntimeHooks(activeMission.missionId);
         } else {
-            var hub = com.indieniinja.world.HubRegistry.get(normalizeKey(save.currentHubId));
-            // A saved worldSeed already includes the hub offset applied during portal travel.
-            long hubSeed = save.worldSeed != 0L ? save.worldSeed
-                : com.indieniinja.world.HubRegistry.hubSeed(soloSeed, hub.id());
-            initializeSoloSimulation(hubSeed, Boolean.getBoolean("ninja.record"), hub.roomCount(),
-                WorldGraph.WorldShape.valueOf(hub.graphShape()), hub.id());
+            // A mission can finish before the player presses interact on its exit.
+            String hubId = savedInMissionWorld
+                ? missionReturnHubId(save.missionOriginHubId, save.soloCurrentHubId)
+                : save.currentHubId;
+            var hub = com.indieniinja.world.HubRegistry.get(normalizeKey(hubId));
+            boolean recording = Boolean.getBoolean("ninja.record");
+            if (savedInMissionWorld) {
+                initializeSoloHubFromTravel(save.missionWorldSeed, hub, recording);
+            } else {
+                // A saved hub seed already includes its destination offset.
+                long hubSeed = save.worldSeed != 0L ? save.worldSeed
+                    : com.indieniinja.world.HubRegistry.hubSeed(soloSeed, hub.id());
+                initializeSoloSimulation(hubSeed, recording, hub.roomCount(),
+                    WorldGraph.WorldShape.valueOf(hub.graphShape()), hub.id());
+            }
             refreshSoloWorldRoomCache();
         }
-        soloCurrentHubId = save.soloCurrentHubId == null || save.soloCurrentHubId.isBlank()
-            ? localSim.hubId : save.soloCurrentHubId;
-
         if (save.visitedRoomKeys != null && !save.visitedRoomKeys.isEmpty()) {
             visitedRooms.clear();
             for (String key : save.visitedRoomKeys) {
@@ -2171,6 +2289,7 @@ public final class GameScreen implements Screen {
         }
 
         restoreSoloPlayerFromSave(save);
+        deliverPendingMissionRewards();
         restoreMissionReachProgressFromSave();
 
         WorldSnapshot snap = localSim.getSnapshot(localFrame++);
@@ -2201,9 +2320,13 @@ public final class GameScreen implements Screen {
             for (String itemId : itemIds) {
                 Integer qty = save.playerInventory.get(itemId);
                 if (itemId == null || itemId.isBlank() || qty == null || qty <= 0) continue;
-                if (!sp.inventory.addItem(itemId, qty)) {
-                    log.warn("[Save] failed to fully restore inventory item {} x{}", itemId, qty);
-                }
+                boolean authoredReward = ItemDatabase.get(itemId) == null && missionManager != null
+                    && missionManager.getAllDefinitionIds().stream()
+                        .anyMatch(id -> missionManager.getDefinition(id).rewardItems.containsKey(itemId));
+                boolean restored = authoredReward
+                    ? addMissionRewardItem(sp.inventory, itemId, qty)
+                    : sp.inventory.addItem(itemId, qty);
+                if (!restored) log.warn("[Save] failed to fully restore inventory item {} x{}", itemId, qty);
             }
         }
         if (save.equippedWeapon != null && !save.equippedWeapon.isBlank()) {
@@ -2226,7 +2349,8 @@ public final class GameScreen implements Screen {
             || save.currentHubId.isBlank()
             || localSim.hubId.equalsIgnoreCase(save.currentHubId);
         boolean hasSavedPosition = save.playerMaxHealth > 0 || save.currentHubX != 0f || save.currentHubY != 0f;
-        if (sameHub && hasSavedPosition) {
+        boolean sameWorld = save.missionWorldSeed == 0L || (missionWorld != null && missionWorld.get() == localSim);
+        if (sameHub && sameWorld && hasSavedPosition) {
             float worldPxW = megamapW * PhysicsConstants.TILE_SIZE;
             float worldPxH = megamapH * PhysicsConstants.TILE_SIZE;
             float maxX = Math.max(0f, worldPxW - sp.physics.width);
@@ -2294,7 +2418,7 @@ public final class GameScreen implements Screen {
             if (room != null && (gx != soloCurrentGridX || gy != soloCurrentGridY)) {
                 soloCurrentGridX = gx;
                 soloCurrentGridY = gy;
-                soloRoomType     = room.type.wire();
+                soloRoomType     = soloRoomType(room);
                 soloNeighborDirs = new java.util.ArrayList<>(room.neighborDirs());
             }
             snap.roomGridX    = soloCurrentGridX;
@@ -2310,17 +2434,17 @@ public final class GameScreen implements Screen {
      * <p>
      * Solo portal travel mirrors the server-side handlePortalTravel() flow: ability
      * gate check, player state snapshot, hub re-initialisation, state restore, zone
-     * transition signal, and save mark — so the campaign experience is identical
+     * transition signal, and save mark â€” so the campaign experience is identical
      * whether played alone or with friends.
      */
 
-    // ── Debug helpers ─────────────────────────────────────────────────────────
+    // â”€â”€ Debug helpers â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 
     private static final java.util.List<String> ALL_ABILITIES = java.util.List.of(
         "double_jump", "dash", "wall_jump", "shuriken", "teleport", "ninjutsu"
     );
 
-    /** F9: cycles through all-abilities-on → all-abilities-off for fast playtest iteration. */
+    /** F9: cycles through all-abilities-on â†’ all-abilities-off for fast playtest iteration. */
     private void toggleDebugAbilities() {
         if (localSim == null) return;
         com.indieniinja.sim.SimPlayer sp = localSim.getPlayer(0);
@@ -2363,13 +2487,13 @@ public final class GameScreen implements Screen {
         // Mission-return portals go back to the launch hub, not to the next-hub
         // destination the level generator stamped on the portal entity.
         String resolvedDestination = PORTAL_TRANSITION_MISSION_RETURN.equals(normalizedTransitionType)
-            ? originHubId
+            ? missionReturnHubId(missionOriginHubId, soloCurrentHubId)
             : destinationId;
 
         com.indieniinja.world.HubRegistry.HubDef hubDef =
             com.indieniinja.world.HubRegistry.get(resolvedDestination);
 
-        // Ability gate — mirrors ServerProtocolHandler.handlePortalTravel() check.
+        // Ability gate â€” mirrors ServerProtocolHandler.handlePortalTravel() check.
         if (!hubDef.isAccessible(sp.unlockedAbilities)) {
             String req = hubDef.requiredAbility().replace('_', ' ').toUpperCase();
             if (hudRenderer != null) hudRenderer.notifyToast("PORTAL LOCKED: REQUIRES " + req);
@@ -2380,67 +2504,67 @@ public final class GameScreen implements Screen {
             return;
         }
 
-        // Snapshot player state before re-initialising the simulation.
-        int   snapHealth         = sp.health;
-        int   snapMaxHealth      = sp.maxHealth;
-        int   snapLevel          = sp.level;
-        int   snapXp             = sp.experience;
-        int   snapCurrency       = sp.inventory.currency;
-        String snapEquippedWeapon = sp.inventory.equippedWeapon;
-        String snapEquippedArmor  = sp.inventory.equippedArmor;
-        java.util.Set<String> snapAbilities = new java.util.LinkedHashSet<>(sp.unlockedAbilities);
-        java.util.Map<String, Integer> snapItems = new java.util.LinkedHashMap<>();
-        for (com.indieniinja.sim.SimInventory.Slot slot : sp.inventory.slots) {
-            if (slot == null || slot.itemId() == null) continue;
-            snapItems.merge(slot.itemId(), slot.quantity(), Integer::sum);
-        }
-
-        // Derive hub-specific seed and reinitialise the simulation for the destination hub.
-        long hubSeed = com.indieniinja.world.HubRegistry.hubSeed(soloSeed, hubDef.id());
-        WorldGraph.WorldShape shape = WorldGraph.WorldShape.valueOf(hubDef.graphShape());
-        initializeSoloSimulation(hubSeed, false, hubDef.roomCount(), shape, hubDef.id());
-
-        // Restore player state to the freshly created SimPlayer.
-        com.indieniinja.sim.SimPlayer newSp = localSim.getPlayer(0);
-        if (newSp != null) {
-            newSp.health    = Math.min(snapHealth, snapMaxHealth);
-            newSp.maxHealth = snapMaxHealth;
-            newSp.level     = snapLevel;
-            newSp.experience = snapXp;
-            newSp.inventory.currency = snapCurrency;
-            newSp.unlockedAbilities.clear();
-            newSp.unlockedAbilities.addAll(snapAbilities);
-            for (java.util.Map.Entry<String, Integer> e : snapItems.entrySet()) {
-                if (!newSp.inventory.addItem(e.getKey(), e.getValue())) {
-                    log.warn("[GameScreen] portal transit: failed to restore item {} x{}",
-                        e.getKey(), e.getValue());
-                }
-            }
-            if (snapEquippedWeapon != null) newSp.inventory.equipItem(snapEquippedWeapon);
-            if (snapEquippedArmor  != null) newSp.inventory.equipItem(snapEquippedArmor);
-            newSp.weaponState = weaponStateFromEquippedItem(newSp.inventory.equippedWeapon);
-        }
-
-        // Restore prevLocalAbilities before the zone transition so the render loop
-        // does not re-fire ability-unlock toasts for abilities the player already had.
-        prevLocalAbilities.clear();
-        prevLocalAbilities.addAll(snapAbilities);
+        PlayerStateForTravel player = capturePlayerState();
+        initializeSoloHubFromTravel(soloSeed, hubDef, false);
+        restorePlayerState(player);
 
         // resetForZoneTransition signals the render loop to clear per-zone state and
         // then call refreshSoloWorldRoomCache() + camera.snapTo() for solo mode.
         if (stateBuffer != null) stateBuffer.resetForZoneTransition();
         String fromHubId = originHubId;
-        soloCurrentHubId = hubDef.id();
         String destinationSpawnRoomId = soloSpawnRoomId(hubDef.id());
         if (saveManager != null) saveManager.markDirty();
         if (hudRenderer != null) hudRenderer.notifyToast("ENTERING: " + hubDef.displayName().toUpperCase());
         log.info(
             "[GameScreen][Playtest][Portal] solo portal travel type={} origin_hub_id={} destination_hub_id={} destination_spawn_room_id={} seed={}",
-            normalizedTransitionType, fromHubId, hubDef.id(), destinationSpawnRoomId, hubSeed
+            normalizedTransitionType, fromHubId, hubDef.id(), destinationSpawnRoomId, soloSeed
         );
     }
 
-    // ── Megamap construction ──────────────────────────────────────────────────
+    private void initializeSoloHubFromTravel(long sourceSeed, com.indieniinja.world.HubRegistry.HubDef hub,
+                                             boolean startRecording) {
+        long hubSeed = com.indieniinja.world.HubRegistry.hubSeed(sourceSeed, hub.id());
+        initializeSoloSimulation(hubSeed, startRecording, hub.roomCount(),
+            WorldGraph.WorldShape.valueOf(hub.graphShape()), hub.id());
+    }
+
+    private static String missionReturnHubId(String missionOrigin, String currentHub) {
+        if (missionOrigin != null && !missionOrigin.isBlank()) return missionOrigin;
+        if (currentHub != null && !currentHub.isBlank()) return currentHub;
+        return "lantern_heights";
+    }
+
+    private record PlayerStateForTravel(int health, int maxHealth, int level, int experience,
+                                        int currency, String weapon, String armor,
+                                        SimInventory.Slot[] items, java.util.Set<String> abilities) {}
+
+    private PlayerStateForTravel capturePlayerState() {
+        SimPlayer player = localSim == null ? null : localSim.getPlayer(0);
+        if (player == null) return null;
+        return new PlayerStateForTravel(player.health, player.maxHealth, player.level, player.experience,
+            player.inventory.currency, player.inventory.equippedWeapon, player.inventory.equippedArmor,
+            player.inventory.slots.clone(), java.util.Set.copyOf(player.unlockedAbilities));
+    }
+
+    private void restorePlayerState(PlayerStateForTravel state) {
+        if (state == null) return;
+        SimPlayer player = localSim.getPlayer(0);
+        player.maxHealth = state.maxHealth();
+        player.health = Math.min(state.health(), player.maxHealth);
+        player.level = state.level();
+        player.experience = state.experience();
+        player.inventory.currency = state.currency();
+        System.arraycopy(state.items(), 0, player.inventory.slots, 0, state.items().length);
+        player.inventory.equippedWeapon = state.weapon();
+        player.inventory.equippedArmor = state.armor();
+        player.weaponState = weaponStateFromEquippedItem(state.weapon());
+        player.unlockedAbilities.clear();
+        player.unlockedAbilities.addAll(state.abilities());
+        prevLocalAbilities.clear();
+        prevLocalAbilities.addAll(state.abilities());
+    }
+
+    // â”€â”€ Megamap construction â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 
     /**
      * Stitch all room tilemaps into a single unified TextureRegion array and
@@ -2460,7 +2584,7 @@ public final class GameScreen implements Screen {
         int megaW = spanW * LEVEL_COLS;
         int megaH = spanH * LEVEL_ROWS;
 
-        log.info("[GameScreen] building megamap {}×{} rooms → {}×{} tiles",
+        log.info("[GameScreen] building megamap {}Ã—{} rooms â†’ {}Ã—{} tiles",
             spanW, spanH, megaW, megaH);
 
         com.badlogic.gdx.graphics.g2d.TextureRegion[][] mega =
@@ -2518,7 +2642,7 @@ public final class GameScreen implements Screen {
             megamapRoomCount, minGX, minGY);
     }
 
-    // ── Audio event detection ─────────────────────────────────────────────────
+    // â”€â”€ Audio event detection â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 
     /**
      * Detect player state transitions and play corresponding SFX.
@@ -2565,7 +2689,7 @@ public final class GameScreen implements Screen {
         }
     }
 
-    // ── Dialogue event handler ────────────────────────────────────────────────
+    // â”€â”€ Dialogue event handler â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 
     /**
      * Receives events emitted by dialogue choices and node exits.
@@ -2586,7 +2710,7 @@ public final class GameScreen implements Screen {
                     startMissionFlow(arg, "dialogue_event");
                 }
             }
-            case "open_shop"     -> { /* stub — shop UI not yet implemented */ }
+            case "open_shop"     -> { /* stub â€” shop UI not yet implemented */ }
             case "advance_act"   -> storyManager.advanceAct();
             case "siren_start_first_trial", "siren_open_mission_board" -> {
                 storyManager.setFlag("siren_intro_seen", "true");
@@ -2594,6 +2718,10 @@ public final class GameScreen implements Screen {
             }
             // Known authored narrative events from data/dialogues.json.
             // Preserve them as story flags even when they do not map to an immediate gameplay action.
+            case "samson_q1_accepted" -> {
+                setStoryFlagAndTriggerCutscene(key, "true");
+                if (saveManager != null) saveManager.markDirty();
+            }
             case "tutorial_completed",
                  "siren_intro_seen",
                  "siren_onboarding_complete",
@@ -2674,7 +2802,7 @@ public final class GameScreen implements Screen {
         };
     }
 
-    // ── Mission objective progress ────────────────────────────────────────────
+    // â”€â”€ Mission objective progress â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 
     /**
      * Detects enemy kills and boss defeats from snapshot diffs, then forwards
@@ -2684,7 +2812,7 @@ public final class GameScreen implements Screen {
      * won't spuriously count the old room's enemies as kills.
      */
     private void tickMissionProgress(WorldSnapshot snap) {
-        // ── Enemy kills ───────────────────────────────────────────────────────
+        // â”€â”€ Enemy kills â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
         java.util.Set<String> currentIds = new java.util.HashSet<>();
         for (com.indieniinja.network.EnemyState e : snap.enemies) currentIds.add(e.enemyId);
 
@@ -2693,7 +2821,10 @@ public final class GameScreen implements Screen {
             int kills = 0;
             for (String id : prevEnemyIds) if (!currentIds.contains(id)) kills++;
             if (kills > 0) {
-                missionManager.onEnemyKilled(kills);
+                // Samson's training bout completes through his yield cutscene.
+                if (!soloMode || !"samson_q1_dojo".equals(missionManager.getActiveMissionId())) {
+                    missionManager.onEnemyKilled(kills);
+                }
                 log.debug("[Mission] {} enemy kill(s) detected", kills);
                 // Persist to save stats
                 var sd = saveManager.getSaveData();
@@ -2707,7 +2838,7 @@ public final class GameScreen implements Screen {
         prevEnemyIds.clear();
         prevEnemyIds.addAll(currentIds);
 
-        // ── Boss defeats ──────────────────────────────────────────────────────
+        // â”€â”€ Boss defeats â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
         for (com.indieniinja.network.BossState boss : snap.bosses) {
             boolean wasAlive = prevBossAlive.getOrDefault(boss.bossId, true);
             if (wasAlive && !boss.alive) {
@@ -2717,7 +2848,7 @@ public final class GameScreen implements Screen {
             prevBossAlive.put(boss.bossId, boss.alive);
         }
 
-        // ── Ability unlocks (Loop 20) ─────────────────────────────────────────
+        // â”€â”€ Ability unlocks (Loop 20) â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
         com.indieniinja.network.PlayerState localP = findPlayerBySlot(snap.players, localSlot);
         if (localP != null) {
             for (String ab : localP.abilities) {
@@ -2825,7 +2956,7 @@ public final class GameScreen implements Screen {
                 live.equippedArmor  = sp.inventory.equippedArmor;
                 live.unlockedAbilities = new java.util.ArrayList<>(sp.unlockedAbilities);
 
-                // Flatten inventory slots → itemId → total quantity
+                // Flatten inventory slots â†’ itemId â†’ total quantity
                 live.playerInventory = new java.util.HashMap<>();
                 for (com.indieniinja.sim.SimInventory.Slot slot : sp.inventory.slots) {
                     if (slot != null) {
@@ -3047,7 +3178,7 @@ public final class GameScreen implements Screen {
         return dst;
     }
 
-    // ── S3 — Parallax helpers ─────────────────────────────────────────────────
+    // â”€â”€ S3 â€” Parallax helpers â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 
     // Maps biome index (0-11) to the parallax set name in parallax.json.
     private static final String[] BIOME_PARALLAX = {
@@ -3089,7 +3220,7 @@ public final class GameScreen implements Screen {
         }
     }
 
-    // ── S0 — Visual dev commands ──────────────────────────────────────────────
+    // â”€â”€ S0 â€” Visual dev commands â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 
     private void registerVisualDevCommands() {
         if (!DevConsole.ENABLED) return;
@@ -3146,7 +3277,7 @@ public final class GameScreen implements Screen {
                 byte[][] decoGrid = DecorationGenerator.generate(
                     currentTileGrid, loadedSeed, currentBiomeIndex, rules, LEVEL_COLS, LEVEL_ROWS);
                 chunkRenderer.loadDecoMap(decoGrid, blobTileSet, currentBiomeIndex);
-                log.accept("[INFO] set_biome=" + args[0] + " (index=" + idx + ") — terrain+parallax+deco rebuilt");
+                log.accept("[INFO] set_biome=" + args[0] + " (index=" + idx + ") â€” terrain+parallax+deco rebuilt");
             });
 
         devConsole.register("regen_room",

@@ -78,6 +78,7 @@ public final class SaveData {
     public Map<String,Integer> missionAttempts   = new HashMap<>();
     public Map<String,Float>   missionBestTimes  = new HashMap<>();
     public Map<String,Integer> playerInventory   = new HashMap<>();
+    public Map<String,Integer> pendingMissionRewards = new HashMap<>();
     public String            equippedWeapon      = null;
     public String            equippedArmor       = null;
     public int               currency            = 0;

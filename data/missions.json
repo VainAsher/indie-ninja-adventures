@@ -1943,7 +1943,7 @@
           "location": "rumour_npc"
         },
         {
-          "type": "reach_location",
+          "type": "talk_to_npc",
           "description": "Speak with Sophia before she leaves",
           "location": "sophia"
         }

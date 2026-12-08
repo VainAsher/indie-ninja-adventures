@@ -54,6 +54,7 @@ ISSUES_URL = f"https://github.com/{FEEDBACK_REPO}/issues/new"
 GAME_EXE_NAME = "ninja_dash.exe"
 SERVER_JAR_NAME = "ninja-server-all.jar"
 CLIENT_JAR_NAME = "ninja-client-all.jar"
+_UPDATE_LOCK_MAX_AGE = 30 * 60
 VERSION_FILE = "version.json"
 LAUNCHER_VERSION = "1.8.0"
 JAVA_MIN_VERSION = 21
@@ -114,7 +115,8 @@ def _get_launcher_config_path() -> Path:
 
 def _read_launcher_config() -> dict:
     try:
-        return json.loads(_get_launcher_config_path().read_text(encoding="utf-8"))
+        config = json.loads(_get_launcher_config_path().read_text(encoding="utf-8"))
+        return config if isinstance(config, dict) else {}
     except Exception:
         return {}
 
@@ -324,25 +326,98 @@ def _read_tail(path: Path, n: int = _LOG_TAIL_LINES) -> str:
         return "(could not read log file)"
 
 
-def _get_java_jar(module: str, name: str) -> Path:
-    root_jar = _get_base_dir() / name
+def _get_java_jars() -> tuple[Path, Path]:
+    """Return the client and server from the same installation."""
+    base_dir = _get_base_dir()
+    installed = (base_dir / CLIENT_JAR_NAME, base_dir / SERVER_JAR_NAME)
     local_app_data = os.environ.get("LOCALAPPDATA")
-    if not getattr(sys, "frozen", False) and local_app_data:
-        build_jar = Path(local_app_data) / "indie-ninja-builds" / module / "libs" / name
-        if build_jar.is_file() and (
-            not root_jar.is_file() or build_jar.stat().st_mtime_ns > root_jar.stat().st_mtime_ns
-        ):
-            logging.getLogger(__name__).info("Using %s build JAR: %s", module, build_jar)
-            return build_jar
-    return root_jar
+    logger = logging.getLogger(__name__)
+    if (
+        not getattr(sys, "frozen", False)
+        and local_app_data
+        and not _read_launcher_config().get("game_dir")
+        and base_dir.resolve() == Path(__file__).resolve().parent.parent
+        and any(part.casefold() == "onedrive" for part in base_dir.resolve().parts)
+    ):
+        build = Path(local_app_data) / "indie-ninja-builds"
+        redirected = (build / "client" / "libs" / CLIENT_JAR_NAME,
+                      build / "server" / "libs" / SERVER_JAR_NAME)
+        try:
+            if all(candidate.is_file() and (
+                not current.is_file() or candidate.stat().st_mtime_ns > current.stat().st_mtime_ns
+            ) for candidate, current in zip(redirected, installed)):
+                logger.info("Using redirected client and server JARs from %s", build)
+                return redirected
+        except OSError as exc:
+            logger.warning("Could not inspect redirected JARs: %s", exc)
+    logger.info("Using installed client and server JARs from %s", base_dir)
+    return installed
 
 
 def _get_server_jar() -> Path:
-    return _get_java_jar("server", SERVER_JAR_NAME)
+    return _get_java_jars()[1]
 
 
 def _get_client_jar() -> Path:
-    return _get_java_jar("client", CLIENT_JAR_NAME)
+    return _get_java_jars()[0]
+
+
+def _acquire_update_lock(path: Path) -> int:
+    flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY
+    while True:
+        try:
+            lock = os.open(path, flags)
+        except FileExistsError:
+            try:
+                lock = _reclaim_update_lock(path, flags)
+            except FileNotFoundError:
+                # The owner may release its lock while we inspect it.
+                continue
+        break
+    if os.name != "nt":
+        import fcntl
+
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            os.close(lock)
+            path.unlink()
+            raise
+    return lock
+
+
+def _reclaim_update_lock(path: Path, flags: int) -> int:
+    stale = path.stat()
+    if time.time() - stale.st_mtime <= _UPDATE_LOCK_MAX_AGE:
+        raise FileExistsError(path)
+    if os.name == "nt":
+        # Serialize stale-lock removal and discard the guard if the process exits.
+        guard = os.open(path.with_suffix(".reclaim"), flags | os.O_TEMPORARY)
+        try:
+            current = path.stat()
+            if (current.st_ino, current.st_mtime_ns) != (stale.st_ino, stale.st_mtime_ns):
+                raise FileExistsError(path)
+            try:
+                # Windows refuses to unlink a lock whose owner still has it open.
+                path.unlink()
+            except PermissionError as exc:
+                raise FileExistsError(path) from exc
+            return os.open(path, flags)
+        finally:
+            os.close(guard)
+
+    import fcntl
+
+    with path.open("rb") as existing:
+        try:
+            fcntl.flock(existing, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            raise FileExistsError(path) from exc
+        current = path.stat()
+        if not os.path.samestat(stale, current) or not os.path.samestat(os.fstat(existing.fileno()), current):
+            raise FileExistsError(path)
+        path.unlink()
+        return os.open(path, flags)
 
 
 def _read_jar_version(path: Path) -> str | None:
@@ -363,11 +438,6 @@ def _read_jar_version(path: Path) -> str | None:
 
 def _compute_save_checksum(content: bytes) -> str:
     return hashlib.sha256(content).hexdigest()
-
-
-def _write_save_checksum(slot_dir: Path) -> None:
-    checksum = _compute_save_checksum((slot_dir / "savegame.json").read_bytes())
-    (slot_dir / "savegame.sha256").write_text(checksum, encoding="utf-8")
 
 
 def _find_java_exe() -> str | None:
@@ -2315,10 +2385,46 @@ class LauncherApp:
         ):
             return
         slot_dir = self._active_slot_dir()
-        content = path.read_bytes()
-        self._backup_save_now(silent=True)
-        (slot_dir / "savegame.json").write_bytes(content)
-        _write_save_checksum(slot_dir)
+        save = slot_dir / "savegame.json"
+        checksum = save.with_suffix(".sha256")
+        token = uuid.uuid4().hex
+        staged_save = slot_dir / f".savegame.{token}.json.tmp"
+        staged_checksum = slot_dir / f".savegame.{token}.sha256.tmp"
+        rollback = slot_dir / f".savegame.{token}.rollback"
+        keep_rollback = False
+        try:
+            content = path.read_bytes()
+            staged_save.write_bytes(content)
+            staged_checksum.write_text(_compute_save_checksum(content), encoding="utf-8")
+            self._backup_save_now(silent=True)
+            if save.exists():
+                shutil.copy2(save, rollback)
+            os.replace(staged_save, save)
+            try:
+                os.replace(staged_checksum, checksum)
+            except OSError as exc:
+                try:
+                    if rollback.exists():
+                        keep_rollback = True
+                        os.replace(rollback, save)
+                        keep_rollback = False
+                    else:
+                        save.unlink()
+                except OSError as rollback_error:
+                    raise OSError(f"{exc}\nCould not roll back the save: {rollback_error}") from exc
+                raise
+        except OSError as exc:
+            recovery = f"\nPrevious save retained at {rollback}" if keep_rollback else ""
+            messagebox.showerror("Restore Failed", f"{exc}{recovery}", parent=self.root)
+            return
+        finally:
+            for temporary in (staged_save, staged_checksum, rollback):
+                if temporary == rollback and keep_rollback:
+                    continue
+                try:
+                    temporary.unlink(missing_ok=True)
+                except OSError:
+                    logging.getLogger(__name__).warning("Could not remove %s", temporary)
         self._refresh_saves_display()
         messagebox.showinfo("Restored", f"Restore complete: {path.name}", parent=self.root)
 
@@ -2999,7 +3105,7 @@ class LauncherApp:
             return
 
         installed = self._game_exe_installed()
-        jars_installed = _get_server_jar().exists() and _get_client_jar().exists()
+        jars_installed = all(jar.exists() for jar in _get_java_jars())
 
         if has_exe:
             # Exe-based release (may also include JARs)
@@ -3097,7 +3203,7 @@ class LauncherApp:
         self._download_cancel.set()
         self._status_var.set("Cancelling…")
 
-    def _sync_player_expectations(self, tag: str) -> tuple[bool, str]:
+    def _sync_player_expectations(self, tag: str, *, base_dir: Path | None = None) -> tuple[bool, str]:
         """
         Download docs/PLAYER_EXPECTATIONS.md for the selected release tag
         and replace the local live copy.
@@ -3113,8 +3219,8 @@ class LauncherApp:
             f"https://raw.githubusercontent.com/{GAME_REPO}/"
             f"{clean_tag}/docs/PLAYER_EXPECTATIONS.md"
         )
-        dest = _get_base_dir() / PLAYER_EXPECTATIONS_REL_PATH
-        tmp = dest.with_suffix(".md.new")
+        dest = (base_dir if base_dir is not None else _get_base_dir()) / PLAYER_EXPECTATIONS_REL_PATH
+        tmp = dest.with_suffix(f".md.{uuid.uuid4().hex}.new")
 
         try:
             req = urllib.request.Request(
@@ -3128,7 +3234,10 @@ class LauncherApp:
             tmp.replace(dest)
             return True, "ok"
         except Exception as exc:
-            tmp.unlink(missing_ok=True)
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                logging.getLogger(__name__).warning("Could not remove %s", tmp)
             return False, str(exc)
 
     def _download_worker(
@@ -3286,12 +3395,22 @@ class LauncherApp:
             CLIENT_JAR_NAME: client_jar_asset,
         }
         base_dir = _get_base_dir()
-        staged = {base_dir / name: base_dir / f"{name}.new" for name in jars}
+        token = uuid.uuid4().hex
+        staged = {base_dir / name: base_dir / f"{name}.{token}.new" for name in jars}
         version_path = base_dir / VERSION_FILE
-        version_stage = version_path.with_suffix(".json.new")
+        version_stage = base_dir / f"{VERSION_FILE}.{token}.new"
         backups = {}
         replaced = []
         error = None
+        lock_path = base_dir / ".update.lock"
+        try:
+            lock = _acquire_update_lock(lock_path)
+        except FileExistsError:
+            self.root.after(0, self._on_download_error, "Another launcher is updating")
+            return
+        except OSError as exc:
+            self.root.after(0, self._on_download_error, str(exc))
+            return
         try:
             if not all(jars.values()) or not tag.lstrip("v"):
                 raise ValueError("A release tag and both JAR assets are required.")
@@ -3332,18 +3451,31 @@ class LauncherApp:
             error = str(exc)
             if rollback_errors:
                 error += "; rollback failed: " + "; ".join(rollback_errors)
+        else:
+            docs_ok, docs_reason = self._sync_player_expectations(tag, base_dir=base_dir)
         finally:
             for temporary in (*staged.values(), version_stage, *backups.values()):
                 try:
                     temporary.unlink(missing_ok=True)
                 except OSError:
                     logging.getLogger(__name__).warning("Could not remove %s", temporary)
+            try:
+                if os.path.samestat(os.fstat(lock), lock_path.stat()):
+                    if os.name == "nt":
+                        os.utime(lock_path, None)
+                        os.close(lock)
+                        lock = None
+                    lock_path.unlink()
+            except OSError:
+                logging.getLogger(__name__).warning("Could not remove %s", lock_path)
+            finally:
+                if lock is not None:
+                    os.close(lock)
 
         if error is not None:
             self.root.after(0, self._on_download_error, error)
             return
 
-        docs_ok, docs_reason = self._sync_player_expectations(tag)
         docs_note = (
             "PLAYER_EXPECTATIONS synced"
             if docs_ok
@@ -3433,10 +3565,7 @@ class LauncherApp:
         lines = []
         _, java_str = _detect_java()
         lines.append(f"Java:    {java_str}")
-        for label, path in [
-            ("Client JAR", _get_client_jar()),
-            ("Server JAR", _get_server_jar()),
-        ]:
+        for label, path in zip(("Client JAR", "Server JAR"), _get_java_jars()):
             if path.exists():
                 try:
                     size = _format_bytes(path.stat().st_size)
@@ -3449,10 +3578,7 @@ class LauncherApp:
 
     def _verify_jar_sha256(self) -> None:
         results = []
-        for label, path in [
-            ("Client JAR", _get_client_jar()),
-            ("Server JAR", _get_server_jar()),
-        ]:
+        for label, path in zip(("Client JAR", "Server JAR"), _get_java_jars()):
             if not path.exists():
                 results.append(f"{label}: not found")
                 continue
@@ -3533,7 +3659,7 @@ class LauncherApp:
 
     def _refresh_java_section(self) -> None:
         """Update JAR status label and button states based on current disk state."""
-        client_jar, server_jar = _get_client_jar(), _get_server_jar()
+        client_jar, server_jar = _get_java_jars()
         client_ok, server_ok = client_jar.is_file(), server_jar.is_file()
         client_version = _read_jar_version(client_jar) if client_ok else None
         server_version = _read_jar_version(server_jar) if server_ok else None

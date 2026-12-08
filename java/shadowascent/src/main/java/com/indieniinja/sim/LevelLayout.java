@@ -604,6 +604,12 @@ public final class LevelLayout {
     public static LevelLayout buildProceduralLayout(
             long seed, java.util.Collection<String> neighborDirs, String roomType,
             String masterHubId, BossSelection bossSelection) {
+        return buildProceduralLayout(seed, neighborDirs, roomType, masterHubId, bossSelection, false);
+    }
+
+    private static LevelLayout buildProceduralLayout(
+            long seed, java.util.Collection<String> neighborDirs, String roomType,
+            String masterHubId, BossSelection bossSelection, boolean bossExitRoom) {
         final int TILE = 32;
         final int COLS = PhysicsConstants.ROOM_WIDTH_TILES;   // 128
         final int ROWS = PhysicsConstants.ROOM_HEIGHT_TILES;  // 128
@@ -819,7 +825,7 @@ public final class LevelLayout {
         // "entry" anchor. A start-room portal previously caused a self-loop (re-entered
         // the current hub) and confused testers who pressed E near spawn.
         List<PortalSpawn> portals = new ArrayList<>();
-        if ("exit".equals(roomType)) {
+        if ("exit".equals(roomType) || bossExitRoom) {
             float portalW   = 64f;
             float portalH   = 96f;
             float minX      = 4 * TILE;
@@ -1138,7 +1144,8 @@ public final class LevelLayout {
 
             // Boss-exit override: exit room uses boss.tmx geometry + boss entity spawns
             String effectiveWire = room.type.wire();
-            if (bossExitFlag && room.gridX == exitRoom.gridX && room.gridY == exitRoom.gridY) {
+            boolean bossExitRoom = bossExitFlag && room == exitRoom;
+            if (bossExitRoom) {
                 effectiveWire = WorldGraph.RoomType.BOSS.wire();
             }
 
@@ -1157,7 +1164,7 @@ public final class LevelLayout {
 
             // ── Build per-room layout to get entity spawns (room-local) ──────
             LevelLayout roomLayout = buildProceduralLayout(
-                room.seed, room.neighborDirs(), effectiveWire, masterHubId, bossSelection);
+                room.seed, room.neighborDirs(), effectiveWire, masterHubId, bossSelection, bossExitRoom);
 
             // Offset all spawns into world-space
             for (EnemySpawn e : roomLayout.enemySpawns)

@@ -1,28 +1,68 @@
+param([switch]$Offline)
+
 $ErrorActionPreference = 'Stop'
 $repoRoot = Split-Path -Parent $PSScriptRoot
-$gradleArgs = $args
-
-Push-Location (Join-Path $repoRoot 'java')
-try {
-    # The checked-in batch wrapper can mask Gradle's exit code at endlocal.
-    $buildFailed = & {
-        $ErrorActionPreference = 'Continue'
-        $failed = $false
-        & .\gradlew.bat --offline buildAll --console=plain @gradleArgs 2>&1 | ForEach-Object {
-            $line = [string]$_
-            Write-Host $line
-            if ($line -match '^(BUILD FAILED|FAILURE: Build failed|Exception in thread "main")') {
-                $failed = $true
-            }
+$gradleArgs = @('buildAll', '--console=plain')
+if ($Offline) {
+    $gradleArgs += '--offline'
+}
+for ($i = 0; $i -lt $args.Count; $i++) {
+    $argument = $args[$i]
+    if ($argument -eq '--console' -or $argument -like '--console=*') {
+        if ($argument -eq '--console') {
+            $i++
+            $consoleValue = $args[$i]
         }
-        $failed -or $LASTEXITCODE -ne 0
+        else {
+            $consoleValue = $argument.Substring('--console='.Length)
+        }
+        if ($consoleValue -notin @('auto', 'plain', 'rich', 'verbose')) {
+            [Console]::Error.WriteLine('--console requires auto, plain, rich, or verbose.')
+            exit 1
+        }
     }
-    if ($buildFailed) {
-        exit 1
+    else {
+        $gradleArgs += $argument
     }
 }
+
+$javaDir = Join-Path $repoRoot 'java'
+$startInfo = [Diagnostics.ProcessStartInfo]::new()
+$startInfo.FileName = if ($env:JAVA_HOME) { Join-Path $env:JAVA_HOME 'bin/java.exe' } else { 'java.exe' }
+$startInfo.WorkingDirectory = $javaDir
+$startInfo.UseShellExecute = $false
+$startInfo.RedirectStandardOutput = $true
+$startInfo.RedirectStandardError = $true
+# Use the checked-in wrapper JAR directly so cmd cannot interpret caller arguments.
+$wrapperArgs = @('-classpath', (Join-Path $javaDir 'gradle/wrapper/gradle-wrapper.jar'),
+    'org.gradle.wrapper.GradleWrapperMain') + $gradleArgs
+# Windows PowerShell lacks ProcessStartInfo.ArgumentList. Escape for Windows argv parsing.
+$startInfo.Arguments = ($wrapperArgs | ForEach-Object {
+    '"' + ($_ -replace '(\\+)$', '$1$1' -replace '(\\*)"', '$1$1\"') + '"'
+}) -join ' '
+
+$process = [Diagnostics.Process]::new()
+$process.StartInfo = $startInfo
+try {
+    [void]$process.Start()
+    $stdout = $process.StandardOutput.ReadToEndAsync()
+    $stderr = $process.StandardError.ReadToEndAsync()
+    $process.WaitForExit()
+    $gradleExitCode = $process.ExitCode
+    $output = $stdout.GetAwaiter().GetResult()
+    $errors = $stderr.GetAwaiter().GetResult()
+}
+catch {
+    [Console]::Error.WriteLine($_.Exception.Message)
+    exit 1
+}
 finally {
-    Pop-Location
+    $process.Dispose()
+}
+[Console]::Out.Write($output)
+[Console]::Error.Write($errors)
+if ($gradleExitCode -ne 0 -or ($output + $errors) -match '(?m)^\s*(BUILD FAILED|FAILURE: |USAGE: gradle|Multiple arguments were provided for command-line option|Exception in thread "main")') {
+    exit 1
 }
 
 Add-Type -AssemblyName System.IO.Compression.FileSystem
@@ -71,3 +111,4 @@ catch {
     [Console]::Error.WriteLine($_.Exception.Message)
     exit 1
 }
+exit 0
