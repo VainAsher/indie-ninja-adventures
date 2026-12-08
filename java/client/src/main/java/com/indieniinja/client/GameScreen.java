@@ -21,6 +21,8 @@ import com.indieniinja.client.game.MissionManager;
 import com.indieniinja.client.game.MissionObjective;
 import com.indieniinja.client.game.ObjectiveType;
 import com.indieniinja.client.game.StoryManager;
+import com.indieniinja.client.game.cutscene.CutsceneLoader;
+import com.indieniinja.client.game.cutscene.CutsceneMarkerRegistry;
 import com.indieniinja.client.network.NetworkClientThread;
 import com.indieniinja.sim.GameSimulator;
 import com.indieniinja.sim.LevelLayout;
@@ -62,6 +64,8 @@ import org.slf4j.LoggerFactory;
 public final class GameScreen implements Screen {
 
     private static final Logger log = LoggerFactory.getLogger(GameScreen.class);
+
+    private static final FileResolver INTERNAL_CAMPAIGN_FILES = path -> Gdx.files.internal(path);
 
     private static final float PHYSICS_DT     = PhysicsConstants.FIXED_DT;
     private static final float MAX_FRAME_TIME = PhysicsConstants.MAX_FRAME_TIME;
@@ -107,8 +111,11 @@ public final class GameScreen implements Screen {
     /** World-space spawn position for solo mode — used by portal travel to warp back to start. */
     private float                  soloSpawnX       = 0f;
     private float                  soloSpawnY       = 0f;
-    /** Hub the solo player is currently in — mirrors SaveData.currentHubId for in-session tracking. */
+    /** Hub used for solo travel, including the return route from a mission. */
     private String                 soloCurrentHubId = "central_hub";
+    /** Identifies the mission simulation without retaining it after portal travel. */
+    private java.lang.ref.WeakReference<GameSimulator> missionWorld;
+    private String missionOriginHubId;
     /** Last hub id for which the HUD hub-identity banner was set — avoids redundant updates. */
     private String                 prevHubIdForBanner = "";
     /** Records per-frame inputs in solo mode when -Dninja.record=true is set. */
@@ -471,69 +478,21 @@ public final class GameScreen implements Screen {
             networkClient.start();
         }
 
-        // Campaign / missions / dialogue / save systems
-        storyManager    = new StoryManager();
-        missionManager  = new MissionManager();
-        missionLocationTriggers = MissionLocationTriggerRegistry.load(
-            Gdx.files.internal("data/mission_location_triggers.json"));
-        java.util.List<String> missingReachObjectives =
-            missionLocationTriggers.findMissingReachObjectives(missionManager);
-        if (!missingReachObjectives.isEmpty()) {
-            log.error("[Mission] missing authored location triggers for {} objective(s): {}",
-                missingReachObjectives.size(), missingReachObjectives);
-        } else {
-            log.info("[Mission] loaded {} authored mission location triggers",
-                missionLocationTriggers.size());
+        initCampaignSystems(INTERNAL_CAMPAIGN_FILES);
+        var loadResult = saveManager.load();
+        if (hudRenderer != null) {
+            switch (loadResult) {
+                case RECOVERED_FROM_BACKUP -> hudRenderer.notifyToast("Save restored from backup");
+                case FAILED -> hudRenderer.notifyToast(
+                    "Save could not be loaded — kept a copy in corrupt_*.json, starting new");
+                default -> { }
+            }
         }
-        dialogueManager = new DialogueManager();
         dialogueManager.setStoryContext(storyManager.toConditionContext());
-        dialogueManager.setEventCallback(this::handleDialogueEvent);
         dialogueOverlay = new DialogueOverlay(dialogueManager);
         missionSelectOverlay = new MissionSelectOverlay(missionManager);
         missionSelectOverlay.setOnStartMission(missionId -> startMissionFlow(missionId, "overlay"));
         missionSelectOverlay.setOnClose(() -> dialogueManager.setStoryContext(storyManager.toConditionContext()));
-        saveManager     = new com.indieniinja.client.game.SaveManager(saveSlot, storyManager, missionManager);
-        saveManager.setPreSaveSync(this::syncSaveState);
-        saveManager.load();
-        cutscenePlayerLocked = false; // safety: never carry a lock across load
-        if (camera != null) camera.restorePlayerFollow();
-        cutsceneEntityOverrides.clear();
-        dialogueManager.setStoryContext(storyManager.toConditionContext());
-        // CutsceneManager — completedIds wired to SaveData in CS-07; empty set for now
-        var cutsceneDefs = com.indieniinja.client.game.cutscene.CutsceneLoader.loadAll();
-        var cutsceneMarkers = com.indieniinja.client.game.cutscene.CutsceneMarkerRegistry.load();
-        cutsceneManager = new com.indieniinja.client.game.cutscene.CutsceneManager(
-                cutsceneDefs, storyManager, dialogueManager,
-                lock -> cutscenePlayerLocked = lock,
-                saveManager.completedCutscenes(),
-                camera,
-                cutsceneMarkers,
-                cutsceneEntityOverrides);
-        cutsceneTriggerRouter = new com.indieniinja.client.game.cutscene.CutsceneTriggerRouter(cutsceneManager);
-        cutsceneManager.setOnCompleteCallback(completedId -> {
-            if ("act1_aen_of_lantern_heights".equals(completedId)) {
-                startMissionFlow("act1_social_grounding", "cutscene_complete");
-            } else if ("samson_sparring_complete".equals(completedId)) {
-                completeActiveMissionWithCutsceneTrigger();
-            }
-        });
-        registerCutsceneDevCommands();
-        missionManager.setOnMissionComplete(() -> {
-            requestMultiplayerMissionObjectivePickupClear(
-                multiplayerMissionPickupSeedMissionId,
-                "mission_complete"
-            );
-            multiplayerMissionPickupSeedMissionId = "";
-            saveManager.markDirty();
-        });
-        missionManager.setOnMissionFail(() -> {
-            requestMultiplayerMissionObjectivePickupClear(
-                multiplayerMissionPickupSeedMissionId,
-                "mission_fail"
-            );
-            multiplayerMissionPickupSeedMissionId = "";
-            saveManager.markDirty();
-        });
 
         // Inventory / shop / minimap overlays
         inventoryOverlay = new InventoryOverlay();
@@ -550,10 +509,7 @@ public final class GameScreen implements Screen {
             // Build initial minimap data and then rehydrate persisted solo runtime state.
             refreshSoloWorldRoomCache();
             restoreSoloRuntimeStateFromSave();
-            gateLinziSpawnBehindVillagerQuests();
-            if (replayPath == null && cutsceneTriggerRouter != null) {
-                cutsceneTriggerRouter.onCampaignStart();
-            }
+            startSoloCampaign();
         }
         shopOverlay.setOnTrade(req -> {
             if (networkClient == null) return;
@@ -587,6 +543,78 @@ public final class GameScreen implements Screen {
         musicManager.loadTracks(Gdx.files.internal("assets/audio/music"));
 
         Gdx.input.setInputProcessor(null);  // InputPoller polls directly; ESC handled in render
+    }
+
+    void initCampaignSystems(FileResolver files) {
+        storyManager    = new StoryManager();
+        missionManager  = new MissionManager(MissionDefinition.loadAll(files.resolve("data/missions.json")));
+        missionLocationTriggers = MissionLocationTriggerRegistry.load(
+            files.resolve("data/mission_location_triggers.json"));
+        java.util.List<String> missingReachObjectives =
+            missionLocationTriggers.findMissingReachObjectives(missionManager);
+        if (!missingReachObjectives.isEmpty()) {
+            log.error("[Mission] missing authored location triggers for {} objective(s): {}",
+                missingReachObjectives.size(), missingReachObjectives);
+        } else {
+            log.info("[Mission] loaded {} authored mission location triggers",
+                missionLocationTriggers.size());
+        }
+        dialogueManager = new DialogueManager();
+        dialogueManager.setStoryContext(storyManager.toConditionContext());
+        dialogueManager.setEventCallback(this::handleDialogueEvent);
+        saveManager     = new com.indieniinja.client.game.SaveManager(saveSlot, storyManager, missionManager);
+        saveManager.setPreSaveSync(this::syncSaveState);
+        cutscenePlayerLocked = false; // safety: never carry a lock across load
+        if (camera != null) camera.restorePlayerFollow();
+        cutsceneEntityOverrides.clear();
+        // Packaged assets use the manifest because internal directories cannot always be listed.
+        boolean packagedAssets = files == INTERNAL_CAMPAIGN_FILES;
+        var cutsceneDefs = packagedAssets
+            ? CutsceneLoader.loadAll()
+            : CutsceneLoader.loadAll(files.resolve("data/cutscenes"));
+        var markersFile = files.resolve("data/cutscenes/markers.json");
+        var cutsceneMarkers = packagedAssets ? CutsceneMarkerRegistry.load()
+            : markersFile.exists() ? CutsceneMarkerRegistry.loadString(markersFile.readString("UTF-8"))
+                                   : CutsceneMarkerRegistry.empty();
+        cutsceneManager = new com.indieniinja.client.game.cutscene.CutsceneManager(
+                cutsceneDefs, storyManager, dialogueManager,
+                lock -> cutscenePlayerLocked = lock,
+                saveManager.completedCutscenes(),
+                camera,
+                cutsceneMarkers,
+                cutsceneEntityOverrides);
+        cutsceneTriggerRouter = new com.indieniinja.client.game.cutscene.CutsceneTriggerRouter(cutsceneManager);
+        cutsceneManager.setOnCompleteCallback(completedId -> {
+            if ("act1_aen_of_lantern_heights".equals(completedId)) {
+                startMissionFlow("act1_social_grounding", "cutscene_complete");
+            } else if ("samson_sparring_complete".equals(completedId)) {
+                completeActiveMissionWithCutsceneTrigger();
+            }
+        });
+        registerCutsceneDevCommands();
+        missionManager.setOnMissionComplete(() -> {
+            requestMultiplayerMissionObjectivePickupClear(
+                multiplayerMissionPickupSeedMissionId,
+                "mission_complete"
+            );
+            multiplayerMissionPickupSeedMissionId = "";
+            saveManager.markDirty();
+        });
+        missionManager.setOnMissionFail(() -> {
+            requestMultiplayerMissionObjectivePickupClear(
+                multiplayerMissionPickupSeedMissionId,
+                "mission_fail"
+            );
+            multiplayerMissionPickupSeedMissionId = "";
+            saveManager.markDirty();
+        });
+    }
+
+    private void startSoloCampaign() {
+        gateLinziSpawnBehindVillagerQuests();
+        if (replayPath == null && cutsceneTriggerRouter != null) {
+            cutsceneTriggerRouter.onCampaignStart();
+        }
     }
 
     @Override
@@ -811,117 +839,12 @@ public final class GameScreen implements Screen {
         if (snap != null) tickAudio(snap);
 
         // ── Mission objective progress (enemy kills, boss defeat) ────────────
-        if (snap != null) tickMissionProgress(snap);
-        if (snap != null) tickMissionContactVolumes(snap);
-        syncMissionTrackerHud();
-        tickOnboardingToasts(delta, snap);
+        tickCampaignLogic(delta, snap);
 
         // ── E-key: interact with nearest interactable NPC or portal ─────────────
         if (!anyOverlay && !paused && snap != null
                 && keyBindings.isJustPressed("interact")) {
-            // Update shop states cache from latest full snapshot
-            for (ShopState ss : snap.shopStates) latestShopStates.put(ss.npcId, ss);
-
-            // Check portal interaction first (portals are closer to the player than NPCs typically)
-            boolean portalTriggered = false;
-            PlayerState localPlayer = findPlayerBySlot(snap.players, localSlot);
-            if (localPlayer != null) {
-                float pcx = localPlayer.posX + 14f;  // player centre (width=28/2)
-                float pcy = localPlayer.posY + 28f;  // player centre (height=56/2)
-                for (com.indieniinja.network.PortalState portal : cachedPortals) {
-                    if (!portal.isActive) continue;
-                    float poCx = portal.x + portal.width  * 0.5f;
-                    float poCy = portal.y + portal.height * 0.5f;
-                    float dx = pcx - poCx, dy = pcy - poCy;
-                    if (dx * dx + dy * dy <= 56f * 56f) {
-                        boolean missionExitPortal = missionManager.isActive() && isMissionExitPortal(portal, snap);
-                        if (missionExitPortal) {
-                            if (missionManager.isExitLocked()) {
-                                log.info("[Mission] exit blocked until objectives are complete");
-                                portalTriggered = true;
-                                break;
-                            }
-                            completeActiveMissionWithCutsceneTrigger();
-                            if (saveManager != null) saveManager.markDirty();
-                            missionReachedLocations.clear();
-                            missionActivatedSwitches.clear();
-                            missionTriggerMissionId = "";
-                            log.info("[Mission] completed on exit contact before portal travel");
-                        }
-                        String transitionType = missionExitPortal
-                            ? PORTAL_TRANSITION_MISSION_RETURN
-                            : PORTAL_TRANSITION_INTER_HUB;
-                        if (networkClient == null) {
-                            // Solo mode: warp player directly to the destination room
-                            // in the unified world-space layout.
-                            handleSoloPortalTravel(portal.destinationId, transitionType);
-                        } else {
-                            // Multiplayer: let the server handle the zone transition.
-                            networkClient.sendMessage(com.indieniinja.network.MessageType.PORTAL_TRAVEL,
-                                java.util.Map.of(
-                                    "destination_id", portal.destinationId,
-                                    "transition_type", transitionType
-                                ));
-                        }
-                        portalTriggered = true;
-                        break;
-                    }
-                }
-            }
-
-            if (!portalTriggered) {
-                NPCState closestNpc = null;
-                if (localPlayer != null) {
-                    float pcx = localPlayer.posX + 14f;
-                    float pcy = localPlayer.posY + 28f;
-                    float bestD2 = Float.MAX_VALUE;
-                    for (NPCState npc : snap.npcs) {
-                        if (!npc.isInteractable) continue;
-                        float ncx = npc.x + 14f;
-                        float ncy = npc.y + 28f;
-                        float dx = pcx - ncx;
-                        float dy = pcy - ncy;
-                        float d2 = dx * dx + dy * dy;
-                        if (d2 < bestD2) {
-                            bestD2 = d2;
-                            closestNpc = npc;
-                        }
-                    }
-                }
-                if (closestNpc != null) {
-                    if (closestNpc.npcType != null
-                            && (closestNpc.npcType.startsWith("btn_") || closestNpc.npcType.startsWith("lever_"))) {
-                        String activeMissionId = missionManager.getActiveMissionId();
-                        if (activeMissionId != null && !activeMissionId.isBlank()) {
-                            missionManager.onSwitchActivated(activeMissionId + ":" + closestNpc.npcId);
-                            log.debug("[Mission] switch activation tagged for mission {} via {}",
-                                activeMissionId, closestNpc.npcId);
-                        }
-                    } else if ("shop".equals(closestNpc.npcType) && latestShopStates.containsKey(closestNpc.npcId)) {
-                        inventoryOverlay.hide();
-                        shopOverlay.open(latestShopStates.get(closestNpc.npcId));
-                    } else if ("crafter".equals(closestNpc.npcType)) {
-                        inventoryOverlay.hide();
-                        shopOverlay.hide();
-                        craftingOverlay.open();
-                    } else if ("mission_giver".equals(closestNpc.npcType)) {
-                        openMissionSelectOverlay("npc_mission_giver");
-                    } else {
-                        String dialogueId = npcDialogueId(closestNpc.npcType, closestNpc.characterId);
-                        boolean cutsceneStarted = triggerNpcCutscene(closestNpc);
-                        if (!cutsceneStarted) {
-                            dialogueManager.setStoryContext(storyManager.toConditionContext());
-                            dialogueManager.startNpcDialogue(dialogueId);
-                        }
-                        // Advance TALK_TO_NPC objectives for named characters.
-                        // characterId matches the location field in mission objectives
-                        // (e.g. "instructor_tai", "samson", "hazel").
-                        if (closestNpc.characterId != null && !closestNpc.characterId.isEmpty()) {
-                            missionManager.onNpcTalkedTo(closestNpc.characterId);
-                        }
-                    }
-                }
-            }
+            handleInteract(snap);
         }
 
         if (snap != null) {
@@ -1269,6 +1192,123 @@ public final class GameScreen implements Screen {
         local.animState = "collapse";
     }
 
+    void handleInteract(WorldSnapshot snap) {
+        // Update shop states cache from latest full snapshot
+        for (ShopState ss : snap.shopStates) latestShopStates.put(ss.npcId, ss);
+
+        // Check portal interaction first (portals are closer to the player than NPCs typically)
+        boolean portalTriggered = false;
+        PlayerState localPlayer = findPlayerBySlot(snap.players, localSlot);
+        if (localPlayer != null) {
+            float pcx = localPlayer.posX + 14f;  // player centre (width=28/2)
+            float pcy = localPlayer.posY + 28f;  // player centre (height=56/2)
+            for (com.indieniinja.network.PortalState portal : cachedPortals) {
+                if (!portal.isActive) continue;
+                float poCx = portal.x + portal.width  * 0.5f;
+                float poCy = portal.y + portal.height * 0.5f;
+                float dx = pcx - poCx, dy = pcy - poCy;
+                if (dx * dx + dy * dy <= 56f * 56f) {
+                    boolean missionExitPortal = missionManager.isActive() && isMissionExitPortal(portal, snap);
+                    if (missionExitPortal) {
+                        if (missionManager.isExitLocked()) {
+                            log.info("[Mission] exit blocked until objectives are complete");
+                            portalTriggered = true;
+                            break;
+                        }
+                        completeActiveMissionWithCutsceneTrigger();
+                        if (saveManager != null) saveManager.markDirty();
+                        missionReachedLocations.clear();
+                        missionActivatedSwitches.clear();
+                        missionTriggerMissionId = "";
+                        log.info("[Mission] completed on exit contact before portal travel");
+                    }
+                    String transitionType = missionExitPortal
+                        ? PORTAL_TRANSITION_MISSION_RETURN
+                        : PORTAL_TRANSITION_INTER_HUB;
+                    if (networkClient == null) {
+                        // Solo mode: warp player directly to the destination room
+                        // in the unified world-space layout.
+                        handleSoloPortalTravel(portal.destinationId, transitionType);
+                    } else {
+                        // Multiplayer: let the server handle the zone transition.
+                        networkClient.sendMessage(com.indieniinja.network.MessageType.PORTAL_TRAVEL,
+                            java.util.Map.of(
+                                "destination_id", portal.destinationId,
+                                "transition_type", transitionType
+                            ));
+                    }
+                    portalTriggered = true;
+                    break;
+                }
+            }
+        }
+
+        if (!portalTriggered) {
+            NPCState closestNpc = null;
+            if (localPlayer != null) {
+                float pcx = localPlayer.posX + 14f;
+                float pcy = localPlayer.posY + 28f;
+                float bestD2 = Float.MAX_VALUE;
+                for (NPCState npc : snap.npcs) {
+                    if (!npc.isInteractable) continue;
+                    float ncx = npc.x + 14f;
+                    float ncy = npc.y + 28f;
+                    float dx = pcx - ncx;
+                    float dy = pcy - ncy;
+                    float d2 = dx * dx + dy * dy;
+                    if (d2 < bestD2) {
+                        bestD2 = d2;
+                        closestNpc = npc;
+                    }
+                }
+            }
+            if (closestNpc != null) {
+                if (closestNpc.npcType != null
+                        && (closestNpc.npcType.startsWith("btn_") || closestNpc.npcType.startsWith("lever_"))) {
+                    String activeMissionId = missionManager.getActiveMissionId();
+                    if (activeMissionId != null && !activeMissionId.isBlank()) {
+                        missionManager.onSwitchActivated(activeMissionId + ":" + closestNpc.npcId);
+                        log.debug("[Mission] switch activation tagged for mission {} via {}",
+                            activeMissionId, closestNpc.npcId);
+                    }
+                } else if ("shop".equals(closestNpc.npcType) && latestShopStates.containsKey(closestNpc.npcId)) {
+                    if (inventoryOverlay != null) inventoryOverlay.hide();
+                    if (shopOverlay != null) shopOverlay.open(latestShopStates.get(closestNpc.npcId));
+                } else if ("crafter".equals(closestNpc.npcType)) {
+                    if (inventoryOverlay != null) inventoryOverlay.hide();
+                    if (shopOverlay != null) shopOverlay.hide();
+                    if (craftingOverlay != null) craftingOverlay.open();
+                } else if ("mission_giver".equals(closestNpc.npcType)) {
+                    openMissionSelectOverlay("npc_mission_giver");
+                } else {
+                    String dialogueId = npcDialogueId(closestNpc.npcType, closestNpc.characterId);
+                    boolean cutsceneStarted = triggerNpcCutscene(closestNpc);
+                    if (!cutsceneStarted) {
+                        dialogueManager.setStoryContext(storyManager.toConditionContext());
+                        dialogueManager.startNpcDialogue(dialogueId);
+                    }
+                    // Advance TALK_TO_NPC objectives for named characters.
+                    // characterId matches the location field in mission objectives
+                    // (e.g. "instructor_tai", "samson", "hazel").
+                    if (closestNpc.characterId != null && !closestNpc.characterId.isEmpty()) {
+                        missionManager.onNpcTalkedTo(closestNpc.characterId);
+                    }
+                }
+            }
+        }
+    }
+
+    void tickCampaignLogic(float dt, WorldSnapshot snap) {
+        if (snap != null) {
+            tickMissionProgress(snap);
+            tickMissionContactVolumes(snap);
+        }
+        if (hudRenderer != null) {
+            syncMissionTrackerHud();
+            tickOnboardingToasts(dt, snap);
+        }
+    }
+
     private void startMissionFlow(String missionId, String source) {
         if (missionId == null || missionId.isBlank()) return;
         MissionDefinition def = missionManager.getDefinition(missionId);
@@ -1287,10 +1327,7 @@ public final class GameScreen implements Screen {
         java.util.Map<String, Integer> objectiveItemCounts = collectMissionObjectiveItemCounts(def);
         if (soloMode) {
             rebuildSoloWorldForMission(def, objectiveItemCounts);
-            if ("samson_q1_dojo".equals(missionId) && localSim != null) {
-                localSim.setBossYieldCallback(
-                    () -> setStoryFlagAndTriggerCutscene("samson_ghost_low_hp", "true"));
-            }
+            attachMissionRuntimeHooks(missionId);
         } else {
             requestMultiplayerMissionObjectivePickups(def, objectiveItemCounts);
         }
@@ -1299,7 +1336,7 @@ public final class GameScreen implements Screen {
         missionTriggerMissionId = missionId;
         lastMissionToastId = missionId;
 
-        hudRenderer.notifyToast("MISSION STARTED: " + def.missionName);
+        if (hudRenderer != null) hudRenderer.notifyToast("MISSION STARTED: " + def.missionName);
         if (saveManager != null) saveManager.markDirty();
         log.info("[Mission] started via {}: {} (rooms={}, shape={})",
             source, missionId, def.roomCount, def.shape);
@@ -1353,14 +1390,28 @@ public final class GameScreen implements Screen {
 
     private void rebuildSoloWorldForMission(MissionDefinition def, java.util.Map<String, Integer> objectiveItemCounts) {
         if (!soloMode || def == null) return;
+        rebuildSoloWorldForMission(def, objectiveItemCounts, System.currentTimeMillis(), soloCurrentHubId);
+        if (hudRenderer != null) hudRenderer.notifyToast("WORLD BUILT: " + targetRoomCountForAct(def) + " ROOMS");
+    }
+
+    private void rebuildSoloWorldForMission(
+        MissionDefinition def, java.util.Map<String, Integer> objectiveItemCounts, long seed, String originHubId
+    ) {
         int targetRooms = targetRoomCountForAct(def);
         WorldGraph.WorldShape shape = parseWorldShape(def.shape);
-        long seed = System.currentTimeMillis();
         initializeSoloSimulation(seed, Boolean.getBoolean("ninja.record"), targetRooms, shape,
             "lantern_heights", def.guaranteedBossExit);
+        missionWorld = new java.lang.ref.WeakReference<>(localSim);
+        missionOriginHubId = originHubId;
         seedSoloMissionObjectivePickups(def, objectiveItemCounts);
         refreshSoloWorldRoomCache();
-        hudRenderer.notifyToast("WORLD BUILT: " + targetRooms + " ROOMS");
+    }
+
+    private void attachMissionRuntimeHooks(String missionId) {
+        if ("samson_q1_dojo".equals(missionId) && localSim != null) {
+            localSim.setBossYieldCallback(
+                () -> setStoryFlagAndTriggerCutscene("samson_ghost_low_hp", "true"));
+        }
     }
 
     private java.util.Map<String, Integer> collectMissionObjectiveItemCounts(MissionDefinition def) {
@@ -1540,8 +1591,8 @@ public final class GameScreen implements Screen {
             }
         }
 
-        boolean interactPressed = keyBindings.isJustPressed("interact")
-            || keyBindings.isJustPressed("throw");
+        boolean interactPressed = keyBindings != null
+            && (keyBindings.isJustPressed("interact") || keyBindings.isJustPressed("throw"));
         if (interactPressed) {
             int requiredSwitches = requiredSwitchActivationCount(def);
             for (int i = 1; i <= requiredSwitches; i++) {
@@ -2027,6 +2078,10 @@ public final class GameScreen implements Screen {
         soloNeighborDirs = new java.util.ArrayList<>(startRoom.neighborDirs());
 
         LevelLayout layout = LevelLayout.buildUnifiedWorldLayout(soloWorldGraph, resolvedHubId);
+        if (chunkRenderer == null) {
+            megamapW = layout.widthTiles;
+            megamapH = layout.heightTiles;
+        }
         localSim = new GameSimulator(startRoom.seed, resolvedHubId, layout);
         localSim.setContentRegistry(clientContentRegistry);
         devConsole.setSimulator(localSim);
@@ -2091,11 +2146,21 @@ public final class GameScreen implements Screen {
         com.indieniinja.client.game.SaveData save = saveManager.getSaveData();
         if (save == null) return;
 
-        if (save.worldSeed != 0 && save.worldSeed != soloSeed) {
-            log.info("[Save] restoring solo world seed: {} -> {}", soloSeed, save.worldSeed);
-            initializeSoloSimulation(save.worldSeed, Boolean.getBoolean("ninja.record"));
+        MissionDefinition activeMission = missionManager.getActiveDefinition();
+        if (save.missionWorldSeed != 0L && activeMission != null) {
+            rebuildSoloWorldForMission(activeMission, null, save.missionWorldSeed, save.missionOriginHubId);
+            attachMissionRuntimeHooks(activeMission.missionId);
+        } else {
+            var hub = com.indieniinja.world.HubRegistry.get(normalizeKey(save.currentHubId));
+            // A saved worldSeed already includes the hub offset applied during portal travel.
+            long hubSeed = save.worldSeed != 0L ? save.worldSeed
+                : com.indieniinja.world.HubRegistry.hubSeed(soloSeed, hub.id());
+            initializeSoloSimulation(hubSeed, Boolean.getBoolean("ninja.record"), hub.roomCount(),
+                WorldGraph.WorldShape.valueOf(hub.graphShape()), hub.id());
             refreshSoloWorldRoomCache();
         }
+        soloCurrentHubId = save.soloCurrentHubId == null || save.soloCurrentHubId.isBlank()
+            ? localSim.hubId : save.soloCurrentHubId;
 
         if (save.visitedRoomKeys != null && !save.visitedRoomKeys.isEmpty()) {
             visitedRooms.clear();
@@ -2110,13 +2175,18 @@ public final class GameScreen implements Screen {
 
         WorldSnapshot snap = localSim.getSnapshot(localFrame++);
         stampSoloFields(snap);
-        stateBuffer.update(snap);
+        if (stateBuffer != null) stateBuffer.update(snap);
     }
 
     private void restoreSoloPlayerFromSave(com.indieniinja.client.game.SaveData save) {
         if (localSim == null || save == null) return;
         SimPlayer sp = localSim.getPlayer(0);
         if (sp == null) return;
+
+        if (save.playerMaxHealth > 0) sp.maxHealth = save.playerMaxHealth;
+        if (save.playerHealth >= 0) sp.health = Math.min(save.playerHealth, sp.maxHealth);
+        if (save.playerLevel > 0) sp.level = save.playerLevel;
+        if (save.playerXp >= 0) sp.experience = save.playerXp;
 
         // Restore inventory totals from save map.
         for (int i = 0; i < sp.inventory.slots.length; i++) {
@@ -2155,7 +2225,7 @@ public final class GameScreen implements Screen {
         boolean sameHub = save.currentHubId == null
             || save.currentHubId.isBlank()
             || localSim.hubId.equalsIgnoreCase(save.currentHubId);
-        boolean hasSavedPosition = save.currentHubX != 0f || save.currentHubY != 0f;
+        boolean hasSavedPosition = save.playerMaxHealth > 0 || save.currentHubX != 0f || save.currentHubY != 0f;
         if (sameHub && hasSavedPosition) {
             float worldPxW = megamapW * PhysicsConstants.TILE_SIZE;
             float worldPxH = megamapH * PhysicsConstants.TILE_SIZE;
@@ -2652,7 +2722,7 @@ public final class GameScreen implements Screen {
         if (localP != null) {
             for (String ab : localP.abilities) {
                 if (!prevLocalAbilities.contains(ab)) {
-                    hudRenderer.notifyAbilityUnlock(ab);
+                    if (hudRenderer != null) hudRenderer.notifyAbilityUnlock(ab);
                     log.info("[Ability] unlocked: {}", ab);
                 }
             }
@@ -2737,11 +2807,19 @@ public final class GameScreen implements Screen {
 
         // Player state from solo sim
         if (localSim != null) {
+            boolean inMissionWorld = missionWorld != null && missionWorld.get() == localSim;
+            live.missionWorldSeed = inMissionWorld ? soloSeed : 0L;
+            live.missionOriginHubId = inMissionWorld ? missionOriginHubId : null;
             com.indieniinja.sim.SimPlayer sp = localSim.getPlayer(0);
             if (sp != null) {
                 live.currentHubId     = localSim.hubId;
                 live.currentHubX      = sp.physics.x;
                 live.currentHubY      = sp.physics.y;
+                live.soloCurrentHubId = soloCurrentHubId;
+                live.playerHealth     = sp.health;
+                live.playerMaxHealth  = sp.maxHealth;
+                live.playerLevel      = sp.level;
+                live.playerXp         = sp.experience;
                 live.currency       = sp.inventory.currency;
                 live.equippedWeapon = sp.inventory.equippedWeapon;
                 live.equippedArmor  = sp.inventory.equippedArmor;

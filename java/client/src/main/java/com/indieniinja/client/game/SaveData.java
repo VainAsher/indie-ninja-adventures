@@ -17,7 +17,7 @@ import java.util.Map;
 public final class SaveData {
 
     // ── Constants ─────────────────────────────────────────────────────────────
-    public static final String CURRENT_VERSION = "0.10.63";
+    public static final String CURRENT_VERSION = "save-v2";
 
     // ── Fields ────────────────────────────────────────────────────────────────
     public String version  = CURRENT_VERSION;
@@ -64,6 +64,14 @@ public final class SaveData {
     public String            currentHubId        = "central_hub";
     public float             currentHubX         = 0f;
     public float             currentHubY         = 0f;
+    public String            soloCurrentHubId;
+    // Negative health/XP and nonpositive max health/level mean the stat was not saved.
+    public int               playerHealth       = -1;
+    public int               playerMaxHealth;
+    public int               playerLevel;
+    public int               playerXp           = -1;
+    public long              missionWorldSeed;
+    public String            missionOriginHubId;
     public List<String>      unlockedRegions     = new ArrayList<>();
     public List<String>      completedMissions   = new ArrayList<>();
     public List<String>      unlockedAbilities   = new ArrayList<>();
