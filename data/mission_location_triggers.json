@@ -181,6 +181,66 @@
       "height": 128,
       "snap_to_reachable_ground": true,
       "max_snap_radius_tiles": 48
+    },
+    {
+      "mission_id": "linzi_q1",
+      "location_id": "lantern_waypoint",
+      "room_grid_x_offset": 0,
+      "room_grid_y_offset": 0,
+      "x": 2080,
+      "y": 3904,
+      "width": 96,
+      "height": 128,
+      "snap_to_reachable_ground": true,
+      "max_snap_radius_tiles": 48
+    },
+    {
+      "mission_id": "linzi_hub_arrival",
+      "location_id": "vale_waypoint",
+      "room_grid_x_offset": 0,
+      "room_grid_y_offset": 0,
+      "x": 2560,
+      "y": 3904,
+      "width": 96,
+      "height": 128,
+      "snap_to_reachable_ground": true,
+      "max_snap_radius_tiles": 48
+    },
+    {
+      "mission_id": "samson_q2_echoes",
+      "location_id": "samson_echo_site",
+      "room_grid_x_offset": 0,
+      "room_grid_y_offset": 0,
+      "x": 2944,
+      "y": 3904,
+      "width": 96,
+      "height": 128,
+      "snap_to_reachable_ground": true,
+      "max_snap_radius_tiles": 48
+    },
+    {
+      "mission_id": "sophia_q2_slander",
+      "location_id": "rumour_npc",
+      "room_grid_x_offset": 0,
+      "room_grid_y_offset": 0,
+      "x": 1792,
+      "y": 3904,
+      "width": 96,
+      "height": 128,
+      "snap_to_reachable_ground": true,
+      "max_snap_radius_tiles": 48
+    },
+    {
+      "mission_id": "sophia_q2_slander",
+      "location_id": "sophia",
+      "room_grid_x_offset": 0,
+      "room_grid_y_offset": 0,
+      "x": 2336,
+      "y": 3904,
+      "width": 96,
+      "height": 128,
+      "snap_to_reachable_ground": true,
+      "max_snap_radius_tiles": 48
     }
   ]
 }

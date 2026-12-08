@@ -1,6 +1,7 @@
 package com.indieniinja.client.game;
 
 import com.badlogic.gdx.Gdx;
+import com.badlogic.gdx.utils.JsonValue;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -10,6 +11,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.function.Predicate;
 
 /**
  * Manages mission lifecycle (start, objective progress, complete, fail).
@@ -22,6 +24,9 @@ import java.util.Map;
 public final class MissionManager {
 
     private static final Logger log = LoggerFactory.getLogger(MissionManager.class);
+
+    public record MissionCompletion(String missionId, String storyTrigger, int currencyReward,
+                                    Map<String, Integer> itemRewards, JsonValue hubImpact) {}
 
     private final Map<String, MissionDefinition> definitions;
     private final Map<String, MissionState>      states      = new HashMap<>();
@@ -40,6 +45,7 @@ public final class MissionManager {
     private Runnable onMissionComplete;
     private Runnable onMissionFail;
     private java.util.function.Consumer<String> onObjectiveComplete;
+    private Predicate<String> storyFlagLookup;
 
     public MissionManager() {
         this(Gdx.app != null && Gdx.files != null
@@ -71,8 +77,8 @@ public final class MissionManager {
     public Map<String, Integer>  getObjectiveProgressSnapshot() { return new HashMap<>(objectiveProgress); }
 
     /**
-     * True if all prerequisite missions in def.requires are COMPLETED.
-     * Empty requires list is always unlocked.
+     * True if all prerequisite missions are completed and, when a story flag
+     * lookup is configured, all required story flags are set.
      */
     public boolean isUnlocked(String missionId) {
         MissionDefinition def = definitions.get(missionId);
@@ -82,7 +88,7 @@ public final class MissionManager {
                 return false;
             }
         }
-        return true;
+        return storyFlagLookup == null || def.unlockRequirements.stream().allMatch(storyFlagLookup);
     }
 
     /** All available mission definitions ordered by difficulty (for mission menu UI). */
@@ -192,11 +198,13 @@ public final class MissionManager {
 
     /**
      * Complete the active mission (Python: MissionManager.complete_mission).
-     * Records best time, distributes rewards, emits callback.
+     * Records the best time, emits the lifecycle callback, and returns authored
+     * effects for the caller to apply. Returns null if no mission is active.
      */
-    public void completeMission() {
-        if (activeMissionId == null) return;
+    public MissionCompletion completeMission() {
+        if (activeMissionId == null) return null;
         String id = activeMissionId;
+        MissionDefinition def = definitions.get(id);
         states.put(id, MissionState.COMPLETED);
         float prev = bestTimes.getOrDefault(id, Float.MAX_VALUE);
         bestTimes.put(id, Math.min(prev, missionTimer));
@@ -208,6 +216,7 @@ public final class MissionManager {
             String.format(java.util.Locale.ROOT, "%.2f", bestTimes.getOrDefault(id, missionTimer)),
             attempts.getOrDefault(id, 1));
         if (onMissionComplete != null) onMissionComplete.run();
+        return new MissionCompletion(id, def.storyTrigger, def.rewardCurrency, def.rewardItems, def.hubImpact);
     }
 
     /**
@@ -314,6 +323,11 @@ public final class MissionManager {
     public void setOnMissionComplete(Runnable cb)                              { onMissionComplete   = cb; }
     public void setOnMissionFail(Runnable cb)                                  { onMissionFail       = cb; }
     public void setOnObjectiveComplete(java.util.function.Consumer<String> cb) { onObjectiveComplete = cb; }
+
+    /** Configure story flag gating. A null lookup disables flag gating. */
+    public void setStoryFlagLookup(Predicate<String> lookup) {
+        storyFlagLookup = lookup;
+    }
 
     // ── Helpers ───────────────────────────────────────────────────────────────
 
